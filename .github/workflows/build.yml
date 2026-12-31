@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-and-test:
     name: Build, Test, and Assemble APKs
@@ -55,3 +58,24 @@ jobs:
           name: slamzy-node-debug-apk
           path: slamzy-node/build/outputs/apk/debug/slamzy-node-debug.apk
           if-no-files-found: error
+
+      - name: Publish debug APKs to GitHub Release (v0.1-latest)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v0.1-latest >/dev/null 2>&1; then
+            gh release upload v0.1-latest \
+              slamzy-host/build/outputs/apk/debug/slamzy-host-debug.apk \
+              slamzy-node/build/outputs/apk/debug/slamzy-node-debug.apk \
+              --clobber
+            gh release edit v0.1-latest \
+              --notes "Latest SLAMZY PORTAL V0.1 debug APKs built from commit ${{ github.sha }}."
+          else
+            gh release create v0.1-latest \
+              slamzy-host/build/outputs/apk/debug/slamzy-host-debug.apk \
+              slamzy-node/build/outputs/apk/debug/slamzy-node-debug.apk \
+              --prerelease \
+              --title "SLAMZY PORTAL V0.1 (Latest Debug APKs)" \
+              --notes "Latest SLAMZY PORTAL V0.1 debug APKs built from commit ${{ github.sha }}."
+          fi
