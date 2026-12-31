@@ -67,10 +67,11 @@ class ProcessRootExecutor(
         }
 
         return try {
-            if (spec.stdinInput != null) {
+            val stdin = spec.stdinInput
+            if (stdin != null) {
                 process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                    writer.write(spec.stdinInput)
-                    if (!spec.stdinInput.endsWith("\n")) {
+                    writer.write(stdin)
+                    if (!stdin.endsWith("\n")) {
                         writer.newLine()
                     }
                     writer.flush()

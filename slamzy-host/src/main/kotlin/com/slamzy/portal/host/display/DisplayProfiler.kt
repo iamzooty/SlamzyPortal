@@ -127,7 +127,7 @@ class DisplayProfiler(private val context: Context) {
                         min(1080, hUpper)
                     ).upper.roundToInt()
                 } catch (_: Throwable) {
-                    videoCaps.supportedFrameRates.upper.roundToInt()
+                    videoCaps.supportedFrameRates.upper
                 }
 
                 if (wUpper >= bestWidth && hUpper >= bestHeight) {

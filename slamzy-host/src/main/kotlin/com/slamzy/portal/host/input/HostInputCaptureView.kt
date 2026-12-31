@@ -86,7 +86,7 @@ class HostInputCaptureView @JvmOverloads constructor(
                 onKeyPacket?.invoke(mapped.packet)
                 return true
             }
-            null -> Unit
+            is MappedHostInput.Touch, null -> Unit
         }
         return super.dispatchKeyEvent(event)
     }
