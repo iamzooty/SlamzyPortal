@@ -47,15 +47,31 @@ class AudioOutputPlayer(
                 .setEncoding(encoding)
                 .build()
 
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(attributes)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(minBufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
+            val track = try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attributes)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(minBufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build()
+                    .also { it.play() }
+            } catch (_: Throwable) {
+                try {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(attributes)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(minBufferBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                        .build()
+                        .also { it.play() }
+                } catch (_: Throwable) {
+                    isEnabled = false
+                    return
+                }
+            }
 
-            track.play()
             audioTrack = track
             clockOffsetUs = null
         }

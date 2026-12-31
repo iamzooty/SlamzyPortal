@@ -43,30 +43,85 @@ class VideoEncoderPipeline(
     var encodedBytesCount: Long = 0L
         private set
 
+    @Volatile
+    var activeWidth: Int = width
+        private set
+
+    @Volatile
+    var activeHeight: Int = height
+        private set
+
+    @Volatile
+    var activeCodec: VideoCodec = codec
+        private set
+
+    private data class EncoderAttempt(
+        val targetCodec: VideoCodec,
+        val w: Int,
+        val h: Int,
+        val targetFps: Int,
+        val targetBitrate: Int,
+        val useCbrAndLowLatency: Boolean
+    )
+
     fun start(): Surface {
-        val alignedW = (width and 1.inv()).coerceAtLeast(320)
-        val alignedH = (height and 1.inv()).coerceAtLeast(240)
-        val format = MediaFormat.createVideoFormat(codec.mimeType, alignedW, alignedH).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(
-                MediaFormat.KEY_BITRATE_MODE,
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        val alignedW = (width and 15.inv()).coerceAtLeast(320)
+        val alignedH = (height and 15.inv()).coerceAtLeast(240)
+        val safeW = minOf(alignedW, 1280)
+        val safeH = minOf(alignedH, 720)
+
+        val attempts = listOf(
+            EncoderAttempt(codec, alignedW, alignedH, fps, bitrateBps, useCbrAndLowLatency = true),
+            EncoderAttempt(codec, alignedW, alignedH, fps.coerceAtMost(60), bitrateBps, useCbrAndLowLatency = false),
+            EncoderAttempt(VideoCodec.H264, safeW, safeH, 60, minOf(bitrateBps, 8_000_000), useCbrAndLowLatency = false)
+        )
+
+        var lastError: Throwable? = null
+        var configuredEncoder: MediaCodec? = null
+        var createdSurface: Surface? = null
+
+        for (attempt in attempts) {
+            var candidate: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(attempt.targetCodec.mimeType, attempt.w, attempt.h).apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, attempt.targetBitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, attempt.targetFps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    if (attempt.useCbrAndLowLatency) {
+                        setInteger(
+                            MediaFormat.KEY_BITRATE_MODE,
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                        )
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                    }
+                }
+                candidate = MediaCodec.createEncoderByType(attempt.targetCodec.mimeType)
+                candidate.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val surface = candidate.createInputSurface()
+                candidate.start()
+                configuredEncoder = candidate
+                createdSurface = surface
+                activeWidth = attempt.w
+                activeHeight = attempt.h
+                activeCodec = attempt.targetCodec
+                break
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { candidate?.release() }
             }
         }
 
-        val encoder = MediaCodec.createEncoderByType(codec.mimeType)
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = encoder.createInputSurface()
-        encoder.start()
+        val encoder = configuredEncoder ?: throw IllegalStateException(
+            "All video encoder configurations failed: ${lastError?.message}",
+            lastError
+        )
+        val surface = createdSurface!!
 
         mediaCodec = encoder
         inputSurface = surface

@@ -12,10 +12,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.net.Inet4Address
 import java.util.concurrent.Executors
 
 class WifiNsdHostTransport(
-    private val context: Context
+    private val context: Context,
+    private val onLog: (String) -> Unit = {}
 ) : HostTransportClient {
 
     override val mode: TransportMode = TransportMode.WIFI_NSD
@@ -29,9 +31,11 @@ class WifiNsdHostTransport(
 
     override suspend fun connect(): TransportChannel = withContext(Dispatchers.IO) {
         val manager = nsdManager ?: throw IOException("NsdManager unavailable")
+        onLog("Wi-Fi NSD: Discovering ${ConnectionConstants.MDNS_NSD_TYPE}...")
         val resolved = discoverFirstService(manager, timeoutMs = 8_000L)
             ?: throw IOException("No Compute node advertising ${ConnectionConstants.MDNS_NSD_TYPE} found on Wi-Fi")
 
+        onLog("Wi-Fi NSD: Connecting TCP to ${resolved.first}:${resolved.second}...")
         SocketTransportChannel.connectTcp(
             mode = TransportMode.WIFI_NSD,
             host = resolved.first,
@@ -97,7 +101,10 @@ class WifiNsdHostTransport(
             val callback = object : NsdManager.ServiceInfoCallback {
                 override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
                 override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
-                    val host = updatedInfo.hostAddresses.firstOrNull()?.hostAddress ?: return
+                    val preferredAddr = updatedInfo.hostAddresses.firstOrNull { it is Inet4Address }
+                        ?: updatedInfo.hostAddresses.firstOrNull()
+                        ?: return
+                    val host = preferredAddr.hostAddress ?: return
                     val port = if (updatedInfo.port > 0) updatedInfo.port else ConnectionConstants.CONTROL_PORT
                     onResolved(host, port)
                     try {

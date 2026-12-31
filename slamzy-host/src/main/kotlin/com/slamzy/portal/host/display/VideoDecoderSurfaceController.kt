@@ -183,27 +183,36 @@ class VideoDecoderSurfaceController {
         val targetSurface = surface ?: return
         if (!targetSurface.isValid) return
 
-        try {
-            val format = MediaFormat.createVideoFormat(videoCodec.mimeType, widthPx, heightPx).apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        val attempts = listOf(true, false)
+        var lastError: Throwable? = null
+        for (lowLatency in attempts) {
+            var decoder: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(videoCodec.mimeType, widthPx, heightPx).apply {
+                    if (lowLatency) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, widthPx * heightPx)
+                    }
+                    lastConfigData?.let { csd ->
+                        setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+                    }
                 }
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, widthPx * heightPx)
-                lastConfigData?.let { csd ->
-                    setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-                }
+                decoder = MediaCodec.createDecoderByType(videoCodec.mimeType)
+                decoder.configure(format, targetSurface, null, 0)
+                decoder.start()
+                codec = decoder
+                waitingForKeyframe = true
+                return
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { decoder?.release() }
             }
-
-            val decoder = MediaCodec.createDecoderByType(videoCodec.mimeType)
-            decoder.configure(format, targetSurface, null, 0)
-            decoder.start()
-            codec = decoder
-            waitingForKeyframe = true
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to configure MediaCodec for ${videoCodec.mimeType} ${widthPx}x${heightPx}", t)
-            onDecoderError?.invoke(t.message ?: "Decoder configuration failed")
-            releaseCodecLocked()
         }
+        Log.e(TAG, "Failed to configure MediaCodec for ${videoCodec.mimeType} ${widthPx}x${heightPx}", lastError)
+        onDecoderError?.invoke(lastError?.message ?: "Decoder configuration failed")
+        releaseCodecLocked()
     }
 
     private fun releaseCodecLocked() {

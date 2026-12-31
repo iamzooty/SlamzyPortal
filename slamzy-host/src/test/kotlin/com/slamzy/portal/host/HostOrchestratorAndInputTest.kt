@@ -24,6 +24,7 @@ import com.slamzy.portal.core.transport.WiFiNoticeEvent
 import com.slamzy.portal.host.input.HostInputMapper
 import com.slamzy.portal.host.input.RawTouchPointer
 import com.slamzy.portal.host.transport.ActiveSessionConfig
+import com.slamzy.portal.host.transport.AdbUsbProtocol
 import com.slamzy.portal.host.transport.HostTransportClient
 import com.slamzy.portal.host.transport.HostTransportOrchestrator
 import com.slamzy.portal.host.transport.TransportSelectionOutcome
@@ -492,5 +493,30 @@ class HostOrchestratorAndInputTest {
         assertTrue(releases.gamepadReleases.all { it.buttonsMask == 0 && it.leftX == 0f && it.leftTrigger == 0f })
         assertEquals(0, mapper.activePointerCount())
         assertEquals(0, mapper.activeKeyCount())
+    }
+
+    @Test
+    fun adbUsbProtocolEncodesHeaderChecksumAndAndroid524ByteRsaPublicKey() {
+        val payload = "tcp:38402\u0000".toByteArray()
+        val header = AdbUsbProtocol.encodeHeader(AdbUsbProtocol.A_OPEN, 1, 0, payload)
+        assertEquals(AdbUsbProtocol.HEADER_BYTES, header.size)
+        val decoded = AdbUsbProtocol.decodeHeader(header)
+        assertEquals(AdbUsbProtocol.A_OPEN, decoded.command)
+        assertEquals(1, decoded.arg0)
+        assertEquals(0, decoded.arg1)
+        assertEquals(payload.size, decoded.dataLength)
+        assertEquals(AdbUsbProtocol.payloadChecksum(payload), decoded.dataChecksum)
+
+        val kpg = java.security.KeyPairGenerator.getInstance("RSA")
+        kpg.initialize(2048)
+        val kp = kpg.generateKeyPair()
+        val pubStruct = AdbUsbProtocol.encodeAndroidAdbPublicKeyStruct(
+            kp.public as java.security.interfaces.RSAPublicKey
+        )
+        assertEquals(524, pubStruct.size)
+        val buf = java.nio.ByteBuffer.wrap(pubStruct).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(64, buf.int) // len = 64 words (2048 bits)
+        val sig = AdbUsbProtocol.signToken(kp, ByteArray(20) { it.toByte() })
+        assertEquals(256, sig.size)
     }
 }

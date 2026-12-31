@@ -108,12 +108,25 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         streamSurfaceView.holder.addCallback(this)
 
         val audioEnabled = HostSessionBridge.activeConfig?.audioEnabled ?: true
-        audioPlayer.start(audioEnabled)
+        runCatching {
+            audioPlayer.start(audioEnabled)
+        }.onFailure { err ->
+            HostSessionBridge.emitLog("Audio playback disabled: ${err.message}")
+        }
 
         if (HostSessionBridge.floatingHudEnabled) {
-            floatingHud = HostFloatingTelemetryHud(this) {
-                requestDisconnectAndFinish("Floating HUD disconnect")
-            }.also { it.show() }
+            runCatching {
+                floatingHud = HostFloatingTelemetryHud(this) {
+                    requestDisconnectAndFinish("Floating HUD disconnect")
+                }.also { it.show() }
+            }
+        }
+
+        videoDecoder.onDecoderError = { errMsg ->
+            HostSessionBridge.emitLog("Decoder: $errMsg")
+            runOnUiThread {
+                tvInWindowTelemetry.text = "Decoder: $errMsg"
+            }
         }
 
         startInputWriterLoop()

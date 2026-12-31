@@ -20,8 +20,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.DisplayMetrics
-import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.slamzy.portal.core.display.DisplayNegotiationResult
@@ -293,89 +291,104 @@ class MediaProjectionCaptureService : Service() {
     }
 
     private fun beginMediaPipelines(negotiation: DisplayNegotiationResult, enableAudio: Boolean) {
-        val projection = mediaProjection ?: return
+        val projection = mediaProjection ?: run {
+            emitStatus("Cannot start stream: MediaProjection is null")
+            return
+        }
         stopEncoderAndAudioOnly()
 
-        if (optionDisplayScaling && negotiation.applyNodeScaling) {
-            displayController.applyNegotiatedScaling(negotiation)
-        }
-
-        val width = negotiation.streamWidth
-        val height = negotiation.streamHeight
-        inputInjector.start(width, height)
-
-        if (optionChargingControl) {
-            deviceController.setChargingEnabled(false)
-        }
-
-        val encoder = VideoEncoderPipeline(
-            width = width,
-            height = height,
-            fps = negotiation.targetFps,
-            bitrateBps = negotiation.bitrateBps,
-            codec = negotiation.codec,
-            onEncodedFrame = { frame: PortalFrame ->
-                sessionCoordinator?.sendMediaFrame(frame)
-            },
-            onStreamStable = {
-                deviceController.markStreamStable(true)
-                if (optionScreenBlank) {
-                    val blankRes = deviceController.setScreenBlanked(true)
-                    if (blankRes.isSuccess) {
-                        emitStatus("Stream stable: Compute screen dimmed/blanked")
-                    }
+        try {
+            if (optionDisplayScaling && negotiation.applyNodeScaling) {
+                runCatching {
+                    displayController.applyNegotiatedScaling(negotiation)
+                }.onFailure { err ->
+                    emitStatus("Display scaling skipped: ${err.message}")
                 }
-            },
-            onError = { err ->
-                emitStatus("Video encoder error: ${err.message}")
             }
-        )
-        videoPipeline = encoder
 
-        val surface = encoder.start()
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
-        val densityDpi = metrics.densityDpi.coerceAtLeast(160)
-
-        val existingDisplay = virtualDisplay
-        if (existingDisplay != null) {
-            existingDisplay.resize(width, height, densityDpi)
-            existingDisplay.setSurface(surface)
-        } else {
-            val vdCheck = projectionGuard.markVirtualDisplayCreated()
-            if (vdCheck.isFailure) {
-                encoder.stop()
-                emitStatus(vdCheck.exceptionOrNull()?.message ?: "VirtualDisplay guard failed")
-                return
+            val width = negotiation.streamWidth
+            val height = negotiation.streamHeight
+            runCatching {
+                inputInjector.start(width, height)
+            }.onFailure { err ->
+                emitStatus("Input injector unavailable: ${err.message}")
             }
-            virtualDisplay = projection.createVirtualDisplay(
-                "SlamzyPortalVirtualDisplay",
-                width,
-                height,
-                densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                mainHandler
-            )
-        }
 
-        if (enableAudio) {
-            val audio = AudioCapturePipeline(
-                context = this,
-                mediaProjection = projection,
-                onAudioFrame = { frame -> sessionCoordinator?.sendMediaFrame(frame) },
-                onError = { err -> emitStatus("Audio capture warning: ${err.message}") }
+            if (optionChargingControl) {
+                runCatching { deviceController.setChargingEnabled(false) }
+            }
+
+            val encoder = VideoEncoderPipeline(
+                width = width,
+                height = height,
+                fps = negotiation.targetFps,
+                bitrateBps = negotiation.bitrateBps,
+                codec = negotiation.codec,
+                onEncodedFrame = { frame: PortalFrame ->
+                    sessionCoordinator?.sendMediaFrame(frame)
+                },
+                onStreamStable = {
+                    deviceController.markStreamStable(true)
+                    if (optionScreenBlank) {
+                        val blankRes = deviceController.setScreenBlanked(true)
+                        if (blankRes.isSuccess) {
+                            emitStatus("Stream stable: Compute screen dimmed/blanked")
+                        }
+                    }
+                },
+                onError = { err ->
+                    emitStatus("Video encoder error: ${err.message}")
+                }
             )
-            if (audio.start()) {
-                audioPipeline = audio
+            videoPipeline = encoder
+
+            val surface = encoder.start()
+            val actualWidth = encoder.activeWidth
+            val actualHeight = encoder.activeHeight
+            val densityDpi = resources.displayMetrics.densityDpi.coerceAtLeast(160)
+
+            val existingDisplay = virtualDisplay
+            if (existingDisplay != null) {
+                existingDisplay.resize(actualWidth, actualHeight, densityDpi)
+                existingDisplay.setSurface(surface)
             } else {
-                emitStatus("Audio capture unavailable (check RECORD_AUDIO permission)")
+                val vdCheck = projectionGuard.markVirtualDisplayCreated()
+                if (vdCheck.isFailure) {
+                    encoder.stop()
+                    emitStatus(vdCheck.exceptionOrNull()?.message ?: "VirtualDisplay guard failed")
+                    return
+                }
+                virtualDisplay = projection.createVirtualDisplay(
+                    "SlamzyPortalVirtualDisplay",
+                    actualWidth,
+                    actualHeight,
+                    densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surface,
+                    null,
+                    mainHandler
+                )
             }
-        }
 
-        emitStatus("Streaming ${width}x${height}@${negotiation.targetFps}fps (${negotiation.codec.name})")
+            if (enableAudio) {
+                val audio = AudioCapturePipeline(
+                    context = this,
+                    mediaProjection = projection,
+                    onAudioFrame = { frame -> sessionCoordinator?.sendMediaFrame(frame) },
+                    onError = { err -> emitStatus("Audio capture warning: ${err.message}") }
+                )
+                if (audio.start()) {
+                    audioPipeline = audio
+                } else {
+                    emitStatus("Audio capture unavailable (check RECORD_AUDIO permission)")
+                }
+            }
+
+            emitStatus("Streaming ${actualWidth}x${actualHeight}@${negotiation.targetFps}fps (${encoder.activeCodec.name})")
+        } catch (t: Throwable) {
+            emitStatus("Stream pipeline failed: ${t.javaClass.simpleName}: ${t.message}")
+            stopEncoderAndAudioOnly()
+        }
     }
 
     private fun stopEncoderAndAudioOnly() {

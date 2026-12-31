@@ -53,8 +53,8 @@ object HostSessionBridge {
         val clients = mapOf(
             TransportMode.USB_AOA to UsbAoaHostTransport(appContext) { msg -> emitLog(msg) },
             TransportMode.USB_ETHERNET to UsbEthernetHostTransport(appContext),
-            TransportMode.USB_ADB to UsbAdbHostTransport(),
-            TransportMode.WIFI_NSD to WifiNsdHostTransport(appContext)
+            TransportMode.USB_ADB to UsbAdbHostTransport(appContext) { msg -> emitLog(msg) },
+            TransportMode.WIFI_NSD to WifiNsdHostTransport(appContext) { msg -> emitLog(msg) }
         )
         return HostTransportOrchestrator(
             clients = clients,
