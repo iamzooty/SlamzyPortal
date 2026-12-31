@@ -27,6 +27,7 @@ import com.slamzy.portal.core.transport.TransportPriority
 import com.slamzy.portal.core.transport.WiFiGamingNoticeTracker
 import com.slamzy.portal.core.transport.WiFiNoticeEvent
 import com.slamzy.portal.core.transport.WiFiNoticeTriggerReason
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -149,17 +150,28 @@ class HostTransportOrchestrator(
 
     suspend fun performHandshake(
         channel: TransportChannel,
-        config: ActiveSessionConfig
+        config: ActiveSessionConfig,
+        handshakeTimeoutMs: Long = 15_000L,
+        onProgress: (String) -> Unit = {}
     ): DisplayNegotiationResult {
         stateMachine.transitionTo(ConnectionState.AUTHENTICATING)
 
-        // 1. Wait for Node AUTH_CHALLENGE
-        val challengeFrame = channel.receiveFrame()
-            ?: throw IOException("Connection closed before AUTH_CHALLENGE")
+        // 1. Wait for Node AUTH_CHALLENGE (bounded timeout so Host never hangs silently)
+        onProgress("Waiting for Compute Node AUTH_CHALLENGE (timeout ${handshakeTimeoutMs / 1000}s)...")
+        val challengeFrame = withTimeoutOrNull(handshakeTimeoutMs) {
+            channel.receiveFrame()
+        } ?: run {
+            runCatching { channel.close() }
+            throw IOException(
+                "Timed out waiting for Node AUTH_CHALLENGE on ${channel.mode.displayLabel}. " +
+                    "Check Compute Node screen for USB Accessory permission prompt or status log."
+            )
+        }
         if (challengeFrame.opcode != PortalOpcode.AUTH_CHALLENGE) {
             throw IOException("Expected AUTH_CHALLENGE, received ${challengeFrame.opcode}")
         }
         val challenge = ControlPayloadCodec.decodeAuthChallenge(challengeFrame.payload)
+        onProgress("Received AUTH_CHALLENGE from ${challenge.deviceId}; sending HMAC AUTH_RESPONSE...")
 
         // 2. Send HMAC AUTH_RESPONSE
         val authResponse = sessionAuth.respondToChallenge(challenge, config.hostDeviceName)
@@ -178,17 +190,32 @@ class HostTransportOrchestrator(
             throw IOException("Failed to send AUTH_RESPONSE")
         }
 
-        // 3. Receive AUTH_RESULT
-        val authResultFrame = channel.receiveFrame()
-            ?: throw IOException("Connection closed before AUTH_RESULT")
-        if (authResultFrame.opcode != PortalOpcode.AUTH_RESULT) {
-            throw IOException("Expected AUTH_RESULT, received ${authResultFrame.opcode}")
+        // 3. Receive AUTH_RESULT (skip any stale retransmitted AUTH_CHALLENGE frames)
+        onProgress("Waiting for Node AUTH_RESULT...")
+        var authResultFrame: PortalFrame? = null
+        val authResultDeadline = System.currentTimeMillis() + handshakeTimeoutMs
+        while (System.currentTimeMillis() < authResultDeadline) {
+            val remaining = (authResultDeadline - System.currentTimeMillis()).coerceAtLeast(100L)
+            val candidate = withTimeoutOrNull(remaining) { channel.receiveFrame() } ?: break
+            if (candidate.opcode == PortalOpcode.AUTH_CHALLENGE) {
+                continue
+            }
+            authResultFrame = candidate
+            break
         }
-        val authResult = ControlPayloadCodec.decodeAuthResult(authResultFrame.payload)
+        val resolvedAuthResult = authResultFrame ?: run {
+            runCatching { channel.close() }
+            throw IOException("Timed out waiting for Node AUTH_RESULT")
+        }
+        if (resolvedAuthResult.opcode != PortalOpcode.AUTH_RESULT) {
+            throw IOException("Expected AUTH_RESULT, received ${resolvedAuthResult.opcode}")
+        }
+        val authResult = ControlPayloadCodec.decodeAuthResult(resolvedAuthResult.payload)
         if (!authResult.accepted) {
             stateMachine.transitionTo(ConnectionState.ERROR)
             throw IOException("Authentication rejected by Compute node: ${authResult.reason}")
         }
+        onProgress("HMAC authenticated (${authResult.reason}); negotiating display profile...")
 
         // 4. Negotiate DisplayProfile
         stateMachine.transitionTo(ConnectionState.NEGOTIATING)
@@ -207,14 +234,19 @@ class HostTransportOrchestrator(
             throw IOException("Failed to send DISPLAY_PROFILE")
         }
 
-        val ackFrame = channel.receiveFrame()
-            ?: throw IOException("Connection closed before DISPLAY_CONFIG_ACK")
+        val ackFrame = withTimeoutOrNull(handshakeTimeoutMs) {
+            channel.receiveFrame()
+        } ?: run {
+            runCatching { channel.close() }
+            throw IOException("Timed out waiting for DISPLAY_CONFIG_ACK")
+        }
         if (ackFrame.opcode != PortalOpcode.DISPLAY_CONFIG_ACK) {
             throw IOException("Expected DISPLAY_CONFIG_ACK, received ${ackFrame.opcode}")
         }
         val ack = ControlPayloadCodec.decodeDisplayConfigAck(ackFrame.payload)
         val result = ack.result
         negotiationResult = result
+        onProgress("Negotiated ${result.streamWidth}x${result.streamHeight}@${result.targetFps}fps (${result.codec.name}); sending STREAM_START...")
 
         // 5. Send STREAM_START propagating preset & scaling preferences
         val selectedCodec = if (config.preferH265 && VideoCodec.H265 in config.displayProfile.supportedCodecs) {

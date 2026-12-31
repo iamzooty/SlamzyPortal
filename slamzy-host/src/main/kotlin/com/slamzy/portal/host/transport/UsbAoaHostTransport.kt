@@ -20,6 +20,7 @@ import com.slamzy.portal.core.transport.TransportMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -30,7 +31,8 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 
 class UsbAoaHostTransport(
-    private val context: Context
+    private val context: Context,
+    private val onLog: (String) -> Unit = {}
 ) : HostTransportClient {
 
     companion object {
@@ -58,15 +60,26 @@ class UsbAoaHostTransport(
         val initialDevice = selectCandidateDevice(manager)
             ?: throw IOException("No USB-C device attached for AOA 2.0")
 
+        onLog(
+            "USB: Found device ${initialDevice.deviceName} " +
+                "(vid=0x${initialDevice.vendorId.toString(16)}, pid=0x${initialDevice.productId.toString(16)})"
+        )
         ensurePermission(manager, initialDevice)
 
         val accessoryDevice = if (isAoaAccessoryDevice(initialDevice)) {
+            onLog("USB: Device already in AOA accessory mode")
             initialDevice
         } else {
+            onLog("USB: Initiating AOA 2.0 control handshake...")
             initiateAoaHandshake(manager, initialDevice)
+            onLog("USB: Waiting for AOA accessory re-enumeration...")
             awaitAccessoryReenumeration(manager)
         }
 
+        onLog(
+            "USB: AOA device ready (vid=0x${accessoryDevice.vendorId.toString(16)}, " +
+                "pid=0x${accessoryDevice.productId.toString(16)}, interfaces=${accessoryDevice.interfaceCount})"
+        )
         ensurePermission(manager, accessoryDevice)
         openBulkChannel(manager, accessoryDevice)
     }
@@ -93,8 +106,9 @@ class UsbAoaHostTransport(
         }
 
         val filter = IntentFilter(ACTION_USB_PERMISSION)
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
         try {
+            onLog("USB: Requesting permission for ${device.deviceName}...")
             val permIntent = Intent(ACTION_USB_PERMISSION).apply {
                 setPackage(context.packageName)
             }
@@ -106,10 +120,16 @@ class UsbAoaHostTransport(
             val pendingIntent = PendingIntent.getBroadcast(context, 0, permIntent, flags)
             manager.requestPermission(device, pendingIntent)
 
-            val granted = withTimeoutOrNull(15_000L) { deferred.await() } ?: false
+            val granted = withTimeoutOrNull(15_000L) {
+                while (!deferred.isCompleted && !manager.hasPermission(device)) {
+                    delay(200L)
+                }
+                if (deferred.isCompleted) deferred.await() else manager.hasPermission(device)
+            } ?: manager.hasPermission(device)
             if (!granted && !manager.hasPermission(device)) {
                 throw IOException("USB host permission denied for ${device.deviceName}")
             }
+            onLog("USB: Permission granted for ${device.deviceName}")
         } finally {
             try {
                 context.unregisterReceiver(receiver)
@@ -197,6 +217,7 @@ class UsbAoaHostTransport(
         var selectedInterface: UsbInterface? = null
         var inEp: UsbEndpoint? = null
         var outEp: UsbEndpoint? = null
+        var selectedPriority = -1
 
         for (i in 0 until device.interfaceCount) {
             val intf = device.getInterface(i)
@@ -213,10 +234,25 @@ class UsbAoaHostTransport(
                 }
             }
             if (candidateIn != null && candidateOut != null) {
-                selectedInterface = intf
-                inEp = candidateIn
-                outEp = candidateOut
-                break
+                val isAdbInterface =
+                    intf.interfaceClass == 255 && intf.interfaceSubclass == 66 && intf.interfaceProtocol == 1
+                val isExactAoaInterface =
+                    intf.interfaceClass == 255 && intf.interfaceSubclass == 255 && intf.interfaceProtocol == 0
+                val priority = when {
+                    isExactAoaInterface -> 3
+                    !isAdbInterface -> 2
+                    else -> 1
+                }
+                onLog(
+                    "USB: Inspecting intf#${intf.id} " +
+                        "(class=${intf.interfaceClass}/${intf.interfaceSubclass}/${intf.interfaceProtocol}, prio=$priority)"
+                )
+                if (priority > selectedPriority) {
+                    selectedPriority = priority
+                    selectedInterface = intf
+                    inEp = candidateIn
+                    outEp = candidateOut
+                }
             }
         }
 
@@ -227,16 +263,21 @@ class UsbAoaHostTransport(
 
         if (!conn.claimInterface(intf, true)) {
             conn.close()
-            throw IOException("Failed to claim AOA bulk USB interface")
+            throw IOException("Failed to claim AOA bulk USB interface #${intf.id}")
         }
+
+        onLog(
+            "USB: Claimed AOA intf#${intf.id} " +
+                "(IN=0x${inEp!!.address.toString(16)} OUT=0x${outEp!!.address.toString(16)})"
+        )
 
         return UsbAoaBulkChannel(
             context = context,
             device = device,
             connection = conn,
             usbInterface = intf,
-            inEndpoint = inEp!!,
-            outEndpoint = outEp!!
+            inEndpoint = inEp,
+            outEndpoint = outEp
         )
     }
 
@@ -284,11 +325,11 @@ class UsbAoaHostTransport(
             }
 
             override fun read(b: ByteArray, off: Int, len: Int): Int {
-                if (closed) return -1
+                if (closed || Thread.currentThread().isInterrupted) return -1
                 if (pos >= limit) {
                     var n = -1
-                    while (!closed) {
-                        n = connection.bulkTransfer(inEndpoint, transferBuf, transferBuf.size, 500)
+                    while (!closed && !Thread.currentThread().isInterrupted) {
+                        n = connection.bulkTransfer(inEndpoint, transferBuf, transferBuf.size, 300)
                         if (n > 0) {
                             pos = 0
                             limit = n
@@ -296,7 +337,7 @@ class UsbAoaHostTransport(
                         }
                         // Timeout (n < 0 or n == 0): continue loop while connection stays open
                     }
-                    if (closed || n <= 0) return -1
+                    if (closed || Thread.currentThread().isInterrupted || n <= 0) return -1
                 }
                 val available = limit - pos
                 val toCopy = minOf(available, len)
@@ -311,7 +352,7 @@ class UsbAoaHostTransport(
                 context,
                 detachReceiver,
                 IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                ContextCompat.RECEIVER_EXPORTED
             )
         }
 
@@ -347,9 +388,9 @@ class UsbAoaHostTransport(
             }
         }
 
-        override suspend fun receiveFrame(): PortalFrame? = withContext(Dispatchers.IO) {
-            if (closed) return@withContext null
-            recvMutex.withLock {
+        override suspend fun receiveFrame(): PortalFrame? = recvMutex.withLock {
+            if (closed) return@withLock null
+            runInterruptible(Dispatchers.IO) {
                 try {
                     PortalFrame.readFromStream(bulkInputStream)
                 } catch (_: Throwable) {

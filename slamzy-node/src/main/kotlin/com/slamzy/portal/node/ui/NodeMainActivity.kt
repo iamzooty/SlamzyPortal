@@ -177,6 +177,19 @@ class NodeMainActivity : AppCompatActivity() {
         btnStopSession.setOnClickListener { stopCaptureSession() }
 
         refreshOnboardingChecks()
+        handleUsbAccessoryIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUsbAccessoryIntent(intent)
+    }
+
+    private fun handleUsbAccessoryIntent(intent: Intent?) {
+        if (intent?.action == android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            appendLog("USB Accessory attached intent received by Compute Node!")
+        }
     }
 
     override fun onDestroy() {
@@ -382,7 +395,7 @@ class NodeMainActivity : AppCompatActivity() {
 
     private fun appendLog(message: String) {
         val current = tvSessionLog.text?.toString().orEmpty()
-        val lines = (current.lines() + message).takeLast(12)
+        val lines = (current.lines().filter { it.isNotBlank() } + message).takeLast(18)
         tvSessionLog.text = lines.joinToString("\n")
     }
 }

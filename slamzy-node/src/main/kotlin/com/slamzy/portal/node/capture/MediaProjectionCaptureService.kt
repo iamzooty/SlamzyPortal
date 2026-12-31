@@ -89,6 +89,8 @@ class MediaProjectionCaptureService : Service() {
     private var telemetryListener: ((TelemetrySnapshot) -> Unit)? = null
     private var statusListener: ((String) -> Unit)? = null
     private var sessionStoppedListener: (() -> Unit)? = null
+    private val statusHistoryLock = Any()
+    private val statusHistory = ArrayDeque<String>()
     private val stopping = AtomicBoolean(false)
 
     private val stopBroadcastReceiver = object : BroadcastReceiver() {
@@ -210,6 +212,10 @@ class MediaProjectionCaptureService : Service() {
         statusListener = onStatus
         telemetryListener = onTelemetry
         sessionStoppedListener = onStopped
+        val snapshot = synchronized(statusHistoryLock) { statusHistory.toList() }
+        for (line in snapshot) {
+            onStatus(line)
+        }
     }
 
     private fun startProjectionForeground() {
@@ -228,7 +234,7 @@ class MediaProjectionCaptureService : Service() {
 
     private fun startTransportAndCoordinator(mode: TransportMode, pairingSecret: String) {
         val server: NodeTransportServer = when (mode) {
-            TransportMode.USB_AOA -> UsbAoaGadgetTransport(this)
+            TransportMode.USB_AOA -> UsbAoaGadgetTransport(this) { msg -> emitStatus(msg) }
             TransportMode.USB_ETHERNET -> UsbEthernetTransport()
             TransportMode.USB_ADB -> UsbAdbServerTransport()
             TransportMode.WIFI_NSD -> WifiNsdServerTransport(this)
@@ -433,6 +439,12 @@ class MediaProjectionCaptureService : Service() {
     }
 
     private fun emitStatus(message: String) {
+        synchronized(statusHistoryLock) {
+            if (statusHistory.size >= 30) {
+                statusHistory.removeFirst()
+            }
+            statusHistory.addLast(message)
+        }
         statusListener?.invoke(message)
     }
 

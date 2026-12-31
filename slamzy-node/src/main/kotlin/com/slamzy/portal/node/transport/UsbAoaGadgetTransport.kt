@@ -26,13 +26,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 2. ConfigFS / FunctionFS gadget endpoints (`/dev/usb-ffs/slamzy/ep1` + `ep2`) when configured on rooted Node.
  */
 class UsbAoaGadgetTransport(
-    private val context: Context
+    private val context: Context,
+    private val onStatus: (String) -> Unit = {}
 ) : NodeTransportServer {
 
     override val mode: TransportMode = TransportMode.USB_AOA
 
     private val running = AtomicBoolean(false)
     private val permissionRequested = AtomicBoolean(false)
+    @Volatile
+    private var lastPermissionRequestMs: Long = 0L
+    @Volatile
+    private var lastLoggedWaitingMs: Long = 0L
     private var acceptThread: Thread? = null
     private var accessoryPfd: ParcelFileDescriptor? = null
     private var activeChannel: TransportChannel? = null
@@ -45,11 +50,16 @@ class UsbAoaGadgetTransport(
             when (intent?.action) {
                 UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
                     permissionRequested.set(false)
+                    onStatus("AOA: USB Accessory detached")
                     onDetachCallback?.invoke()
                 }
                 ACTION_USB_ACCESSORY_PERMISSION -> {
+                    permissionRequested.set(false)
                     val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    if (!granted) {
+                    if (granted) {
+                        onStatus("AOA: USB Accessory permission granted")
+                    } else {
+                        onStatus("AOA: USB Accessory permission denied by user")
                         onErrorCallback?.invoke(
                             SecurityException("USB Accessory permission denied by user")
                         )
@@ -63,6 +73,8 @@ class UsbAoaGadgetTransport(
         if (!running.compareAndSet(false, true)) return
         onErrorCallback = onError
         permissionRequested.set(false)
+        lastPermissionRequestMs = 0L
+        lastLoggedWaitingMs = 0L
 
         val filter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
@@ -72,12 +84,13 @@ class UsbAoaGadgetTransport(
             context,
             usbReceiver,
             filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
+            ContextCompat.RECEIVER_EXPORTED
         )
         receiverRegistered = true
 
         val thread = Thread({
             try {
+                onStatus("AOA: Listening for USB Accessory or FunctionFS...")
                 while (running.get()) {
                     val channel = tryOpenAccessoryChannel() ?: tryOpenFunctionFsChannel()
                     if (channel != null) {
@@ -91,8 +104,9 @@ class UsbAoaGadgetTransport(
                             Thread.sleep(250L)
                         }
                         activeChannel = null
+                        onStatus("AOA: Channel closed, waiting for Host reconnect...")
                     } else {
-                        Thread.sleep(500L)
+                        Thread.sleep(300L)
                     }
                 }
             } catch (t: Throwable) {
@@ -121,14 +135,28 @@ class UsbAoaGadgetTransport(
 
     private fun tryOpenAccessoryChannel(): TransportChannel? {
         val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
-        val accessories: Array<out UsbAccessory> = usbManager.accessoryList ?: return null
+        val accessories: Array<out UsbAccessory>? = usbManager.accessoryList
+        if (accessories == null || accessories.isEmpty()) {
+            val now = System.currentTimeMillis()
+            if (now - lastLoggedWaitingMs > 5000L) {
+                lastLoggedWaitingMs = now
+                onStatus("AOA: No USB Accessory attached yet (waiting for Host AOA start)")
+            }
+            return null
+        }
         val match = accessories.firstOrNull { acc ->
             acc.manufacturer == ConnectionConstants.AOA_MANUFACTURER ||
                 acc.model == ConnectionConstants.AOA_MODEL
         } ?: accessories.firstOrNull() ?: return null
 
         if (!usbManager.hasPermission(match)) {
+            val now = System.currentTimeMillis()
+            if (permissionRequested.get() && now - lastPermissionRequestMs > 5000L) {
+                permissionRequested.set(false)
+            }
             if (permissionRequested.compareAndSet(false, true)) {
+                lastPermissionRequestMs = now
+                onStatus("AOA: Found accessory (${match.manufacturer}/${match.model}) — requesting permission...")
                 val permIntent = Intent(ACTION_USB_ACCESSORY_PERMISSION).apply {
                     setPackage(context.packageName)
                 }
@@ -144,8 +172,21 @@ class UsbAoaGadgetTransport(
             return null
         }
         permissionRequested.set(false)
-        val pfd = usbManager.openAccessory(match) ?: return null
+        val pfd = try {
+            usbManager.openAccessory(match)
+        } catch (t: Throwable) {
+            onStatus("AOA: openAccessory threw ${t.message}")
+            null
+        } ?: run {
+            val now = System.currentTimeMillis()
+            if (now - lastLoggedWaitingMs > 3000L) {
+                lastLoggedWaitingMs = now
+                onStatus("AOA: openAccessory returned null (permission granted, retrying...)")
+            }
+            return null
+        }
         accessoryPfd = pfd
+        onStatus("AOA: Opened USB Accessory (${match.manufacturer}/${match.model})!")
         val fd = pfd.fileDescriptor
         val input = FileInputStream(fd)
         val output = FileOutputStream(fd)

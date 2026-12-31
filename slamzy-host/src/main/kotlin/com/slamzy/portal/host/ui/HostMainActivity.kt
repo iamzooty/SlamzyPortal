@@ -56,6 +56,7 @@ class HostMainActivity : AppCompatActivity() {
     private lateinit var etPairingSecret: EditText
     private lateinit var btnGrantOverlay: Button
     private lateinit var tvConnectionStatus: TextView
+    private lateinit var tvHostLog: TextView
     private lateinit var btnConnectStart: Button
     private lateinit var btnDisconnect: Button
 
@@ -65,6 +66,7 @@ class HostMainActivity : AppCompatActivity() {
 
         orchestrator = HostSessionBridge.getOrCreateOrchestrator(this)
         bindViews()
+        HostSessionBridge.logListener = { msg -> runOnUiThread { appendHostLog(msg) } }
         etPairingSecret.setText(HostSessionBridge.pairingSecret)
         setupQualitySpinner()
         refreshDisplayProfile()
@@ -91,6 +93,7 @@ class HostMainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        HostSessionBridge.logListener = null
         super.onDestroy()
         uiScope.cancel()
     }
@@ -112,6 +115,7 @@ class HostMainActivity : AppCompatActivity() {
         etPairingSecret = findViewById(R.id.etPairingSecret)
         btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
         tvConnectionStatus = findViewById(R.id.tvConnectionStatus)
+        tvHostLog = findViewById(R.id.tvHostLog)
         btnConnectStart = findViewById(R.id.btnConnectStart)
         btnDisconnect = findViewById(R.id.btnDisconnect)
     }
@@ -243,6 +247,7 @@ class HostMainActivity : AppCompatActivity() {
                     is TransportSelectionOutcome.Connected -> {
                         tvConnectionStatus.text =
                             "Connected on ${outcome.mode.displayLabel}. Authenticating HMAC session…"
+                        appendHostLog("Connected on ${outcome.mode.displayLabel}; starting handshake...")
                         val config = ActiveSessionConfig(
                             displayProfile = displayProfile,
                             hostDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
@@ -252,7 +257,16 @@ class HostMainActivity : AppCompatActivity() {
                             requestedPreset = preset,
                             allowNodeScaling = cbNodeScaling.isChecked
                         )
-                        val negotiated = orchestrator.performHandshake(outcome.channel, config)
+                        val negotiated = orchestrator.performHandshake(
+                            channel = outcome.channel,
+                            config = config,
+                            onProgress = { step ->
+                                runOnUiThread {
+                                    tvConnectionStatus.text = step
+                                    appendHostLog(step)
+                                }
+                            }
+                        )
                         HostSessionBridge.activeConfig = config
                         HostSessionBridge.negotiationResult = negotiated
                         HostSessionBridge.floatingHudEnabled = cbFloatingHud.isChecked
@@ -264,9 +278,16 @@ class HostMainActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 orchestrator.disconnectGracefully(t.message ?: "Connection failed")
+                appendHostLog("ERROR: ${t.message ?: t.javaClass.simpleName}")
                 setUiIdleState("Error: ${t.message ?: "Unable to connect"}")
             }
         }
+    }
+
+    private fun appendHostLog(message: String) {
+        val current = tvHostLog.text?.toString().orEmpty()
+        val lines = (current.lines().filter { it.isNotBlank() } + message).takeLast(14)
+        tvHostLog.text = lines.joinToString("\n")
     }
 
     private fun setUiIdleState(message: String) {

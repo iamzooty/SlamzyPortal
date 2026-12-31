@@ -70,7 +70,16 @@ class StreamTransportChannel(
             val encoded = frame.encode()
             synchronized(writeLock) {
                 if (closed.get()) return false
-                output.write(encoded)
+                if (mode == TransportMode.USB_AOA && encoded.size > MAX_AOA_WRITE_BYTES) {
+                    var offset = 0
+                    while (offset < encoded.size) {
+                        val chunkLen = minOf(MAX_AOA_WRITE_BYTES, encoded.size - offset)
+                        output.write(encoded, offset, chunkLen)
+                        offset += chunkLen
+                    }
+                } else {
+                    output.write(encoded)
+                }
                 output.flush()
             }
             true
@@ -78,6 +87,11 @@ class StreamTransportChannel(
             close()
             false
         }
+    }
+
+    companion object {
+        // Android Linux f_accessory BULK_BUFFER_SIZE is 16384 bytes per write()
+        private const val MAX_AOA_WRITE_BYTES = 16000
     }
 
     override suspend fun receiveFrame(): PortalFrame? {
@@ -239,15 +253,36 @@ class NodeSessionCoordinator(
             var wasStreaming = false
             var watchdog: Job? = null
             var telemetryJob: Job? = null
+            var challengeResendJob: Job? = null
 
             try {
                 val challenge: AuthChallengePayload = sessionAuth.createChallenge(deviceId, server.mode)
+                val challengePayload = ControlPayloadCodec.encodeAuthChallenge(challenge)
+                onStatusMessage("Sending AUTH_CHALLENGE on ${server.mode.displayLabel}...")
                 val challengeFrame = nextControlFrame(
                     PortalOpcode.AUTH_CHALLENGE,
-                    ControlPayloadCodec.encodeAuthChallenge(challenge)
+                    challengePayload
                 )
                 if (!channel.sendFrame(challengeFrame)) {
+                    onStatusMessage("Failed to write initial AUTH_CHALLENGE on ${server.mode.displayLabel}")
                     return@launch
+                }
+
+                // On USB AOA, Host may still be approving the USB permission dialog when Node opens
+                // the accessory fd; periodically re-emit the same AUTH_CHALLENGE until authenticated.
+                if (server.mode == TransportMode.USB_AOA) {
+                    challengeResendJob = launch {
+                        var attempts = 1
+                        while (isActive && channel.isConnected && !activeSessionAuthenticated && attempts < 15) {
+                            delay(1200L)
+                            if (activeSessionAuthenticated || !channel.isConnected) break
+                            attempts++
+                            val ok = channel.sendFrame(
+                                nextControlFrame(PortalOpcode.AUTH_CHALLENGE, challengePayload)
+                            )
+                            if (!ok) break
+                        }
+                    }
                 }
 
                 var lastInboundMs = System.currentTimeMillis()
@@ -377,6 +412,7 @@ class NodeSessionCoordinator(
                             break
                         }
                         activeSessionAuthenticated = true
+                        challengeResendJob?.cancel()
                         stateMachine.transitionTo(ConnectionState.NEGOTIATING)
                         onStatusMessage("Authenticated Host (${response?.deviceName ?: "Host"}) via ${server.mode.displayLabel}")
                         continue
@@ -486,6 +522,7 @@ class NodeSessionCoordinator(
             } catch (t: Throwable) {
                 onStatusMessage("Session read loop error: ${t.message}")
             } finally {
+                challengeResendJob?.cancel()
                 watchdog?.cancel()
                 telemetryJob?.cancel()
                 runCatching { channel.close() }

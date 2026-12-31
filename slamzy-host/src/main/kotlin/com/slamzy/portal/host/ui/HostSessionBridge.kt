@@ -30,7 +30,14 @@ object HostSessionBridge {
     @Volatile
     var pairingSecret: String = SessionAuth.DEFAULT_USB_PAIRING_TOKEN
 
+    @Volatile
+    var logListener: ((String) -> Unit)? = null
+
     private val sharedWifiNoticeTracker = WiFiGamingNoticeTracker()
+
+    fun emitLog(message: String) {
+        logListener?.invoke(message)
+    }
 
     fun getOrCreateOrchestrator(
         context: Context,
@@ -44,7 +51,7 @@ object HostSessionBridge {
         pairingSecret = normalizedSecret
         val appContext = context.applicationContext
         val clients = mapOf(
-            TransportMode.USB_AOA to UsbAoaHostTransport(appContext),
+            TransportMode.USB_AOA to UsbAoaHostTransport(appContext) { msg -> emitLog(msg) },
             TransportMode.USB_ETHERNET to UsbEthernetHostTransport(appContext),
             TransportMode.USB_ADB to UsbAdbHostTransport(),
             TransportMode.WIFI_NSD to WifiNsdHostTransport(appContext)

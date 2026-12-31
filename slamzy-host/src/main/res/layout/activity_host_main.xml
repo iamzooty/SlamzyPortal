@@ -222,6 +222,18 @@
             android:textColor="#CBD5E1"
             android:textSize="13sp" />
 
+        <TextView
+            android:id="@+id/tvHostLog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#020617"
+            android:fontFamily="monospace"
+            android:padding="8dp"
+            android:text="Host diagnostics ready."
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
+
         <Button
             android:id="@+id/btnConnectStart"
             android:layout_width="match_parent"
