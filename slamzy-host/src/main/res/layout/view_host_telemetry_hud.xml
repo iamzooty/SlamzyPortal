@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="#CC0F172A"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:padding="8dp">
+
+    <TextView
+        android:id="@+id/tvFloatingHudMetrics"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/hud_waiting"
+        android:textColor="#F8FAFC"
+        android:textSize="11sp" />
+
+    <Button
+        android:id="@+id/btnFloatingHudDisconnect"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:backgroundTint="#EF4444"
+        android:minHeight="30dp"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp"
+        android:text="@string/hud_disconnect"
+        android:textColor="#FFFFFF"
+        android:textSize="11sp" />
+
+</LinearLayout>

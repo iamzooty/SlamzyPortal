@@ -1,0 +1,26 @@
+# Gradle & Build Outputs
+.gradle/
+build/
+*/build/
+!gradle/wrapper/gradle-wrapper.properties
+
+# Android & IDE
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Packaged Android binaries
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Standalone uinput C helper build artifacts
+tools/uinput_helper/slamzy_uinput
+tools/uinput_helper/*.o
+tools/uinput_helper/*.out

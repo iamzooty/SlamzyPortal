@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SLAMZY PORTAL Host</string>
+    <string name="host_role_title">Host Display &amp; Controller</string>
+    <string name="host_role_subtitle">Zero-root plug-and-play USB-C primary display, audio output &amp; controller for a rooted Compute node.</string>
+    <string name="display_profile_header">Host Display &amp; Decoder Profile</string>
+    <string name="transport_header">Transport Selection (USB-C Primary)</string>
+    <string name="transport_auto_usb">Auto USB-C Primary (AOA &gt; ECM/RNDIS &gt; ADB)</string>
+    <string name="transport_usb_aoa">USB-C AOA 2.0 (Primary Bulk)</string>
+    <string name="transport_usb_ethernet">USB-C Ethernet (CDC-ECM / RNDIS)</string>
+    <string name="transport_usb_adb">USB-C ADB Tunnel (127.0.0.1:38402 + HMAC)</string>
+    <string name="transport_wifi_fallback">Local Wi-Fi Fallback (_slamzyportal._tcp)</string>
+    <string name="quality_header">Requested Stream Profile</string>
+    <string name="option_audio_enable">Enable Audio Playback (48 kHz PCM16)</string>
+    <string name="option_prefer_h265">Prefer H.265 (HEVC) if supported</string>
+    <string name="option_node_scaling">Allow Compute display scaling to Host</string>
+    <string name="option_floating_hud">Enable Floating Telemetry HUD (Overlay)</string>
+    <string name="option_pairing_secret">Session Pairing Secret (Optional, defaults to USB auto-pair)</string>
+    <string name="btn_grant_overlay">Grant Overlay Permission</string>
+    <string name="btn_connect_start">Connect &amp; Start Display</string>
+    <string name="btn_disconnect">Disconnect</string>
+    <string name="btn_switch_usb">Switch to USB-C Primary</string>
+    <string name="status_idle">Idle — Connect Compute node via USB-C cable.</string>
+    <string name="hud_disconnect">Disconnect</string>
+    <string name="hud_waiting">Waiting for stream telemetry…</string>
+</resources>
