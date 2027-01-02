@@ -296,6 +296,7 @@ class UsbAoaHostTransport(
 
         private val sendMutex = Mutex()
         private val recvMutex = Mutex()
+        private val outLock = Any()
         private val firstInboundReceived = java.util.concurrent.atomic.AtomicBoolean(false)
         private var readySyncThread: Thread? = null
 
@@ -332,13 +333,24 @@ class UsbAoaHostTransport(
                 if (closed || Thread.currentThread().isInterrupted) return -1
                 if (pos >= limit) {
                     var n = -1
+                    var timeoutMisses = 0
                     while (!closed && !Thread.currentThread().isInterrupted) {
-                        n = connection.bulkTransfer(inEndpoint, transferBuf, transferBuf.size, 300)
+                        n = connection.bulkTransfer(inEndpoint, transferBuf, transferBuf.size, 1000)
                         if (n > 0) {
-                            firstInboundReceived.set(true)
+                            if (firstInboundReceived.compareAndSet(false, true)) {
+                                val preview = (0 until minOf(n, 4)).joinToString(" ") {
+                                    String.format("%02x", transferBuf[it])
+                                }
+                                onLog("USB: AOA first IN packet received ($n bytes: $preview)")
+                            }
                             pos = 0
                             limit = n
                             break
+                        } else {
+                            timeoutMisses++
+                            if (timeoutMisses == 1 || timeoutMisses == 5) {
+                                onLog("USB: AOA IN bulkTransfer returned $n (attempt #$timeoutMisses)")
+                            }
                         }
                     }
                     if (closed || Thread.currentThread().isInterrupted || n <= 0) return -1
@@ -367,7 +379,10 @@ class UsbAoaHostTransport(
                 val deadline = System.currentTimeMillis() + 14_000L
                 while (!closed && !firstInboundReceived.get() && System.currentTimeMillis() < deadline) {
                     val written = runCatching {
-                        connection.bulkTransfer(outEndpoint, readyMagic, readyMagic.size, 500)
+                        synchronized(outLock) {
+                            if (firstInboundReceived.get() || closed) -1
+                            else connection.bulkTransfer(outEndpoint, readyMagic, readyMagic.size, 500)
+                        }
                     }.getOrDefault(-1)
                     if (written == readyMagic.size) {
                         sentCount++
@@ -391,6 +406,7 @@ class UsbAoaHostTransport(
 
         override suspend fun sendFrame(frame: PortalFrame): Boolean = withContext(Dispatchers.IO) {
             if (closed) return@withContext false
+            firstInboundReceived.set(true)
             sendMutex.withLock {
                 try {
                     val data = frame.encode()
@@ -402,8 +418,11 @@ class UsbAoaHostTransport(
                         } else {
                             data.copyOfRange(offset, offset + chunkLen)
                         }
-                        val written = connection.bulkTransfer(outEndpoint, chunk, chunk.size, 2000)
+                        val written = synchronized(outLock) {
+                            connection.bulkTransfer(outEndpoint, chunk, chunk.size, 2000)
+                        }
                         if (written <= 0) {
+                            onLog("USB: AOA OUT bulkTransfer failed ($written)")
                             closeSync()
                             return@withLock false
                         }

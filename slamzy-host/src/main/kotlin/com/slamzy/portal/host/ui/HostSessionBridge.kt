@@ -50,6 +50,7 @@ object HostSessionBridge {
     private val logHistory = ArrayDeque<String>(64)
 
     fun emitLog(message: String) {
+        runCatching { android.util.Log.i("SlamzyHost", message) }
         synchronized(logHistoryLock) {
             if (logHistory.size >= 60) {
                 logHistory.removeFirst()

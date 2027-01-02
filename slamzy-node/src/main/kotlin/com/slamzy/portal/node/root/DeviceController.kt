@@ -202,13 +202,19 @@ class DeviceController(
         val path = caps.chargingControlPath
         if (path != null) {
             if (originalChargingValue == null) {
-                originalChargingValue = fileReadCheck(path)?.takeIf { it.all(Char::isDigit) } ?: "1"
+                originalChargingValue = when {
+                    path == MTK_CURRENT_CMD_PATH -> "0 0"
+                    path.endsWith("input_suspend") || path.endsWith("disable_charger") ->
+                        fileReadCheck(path)?.takeIf { it.all(Char::isDigit) } ?: "0"
+                    else -> fileReadCheck(path)?.takeIf { it.all(Char::isDigit) } ?: "1"
+                }
             }
 
-            val valueToWrite = if (path.endsWith("input_suspend")) {
-                if (enabled) "0" else "1"
-            } else {
-                if (enabled) "1" else "0"
+            val valueToWrite = when {
+                path == MTK_CURRENT_CMD_PATH -> if (enabled) "0 0" else "0 1"
+                path.endsWith("input_suspend") || path.endsWith("disable_charger") ->
+                    if (enabled) "0" else "1"
+                else -> if (enabled) "1" else "0"
             }
 
             val res = rootManager.writeAllowlistedSysfs(DeviceInterfaceKind.CHARGING_CONTROL, path, valueToWrite)
@@ -262,7 +268,11 @@ class DeviceController(
         if (!chargingModified) return Result.success(Unit)
         val path = cachedCapabilities?.chargingControlPath ?: CHARGING_CANDIDATES.firstOrNull { fileExistsCheck(it) }
         if (path != null) {
-            val restoreVal = originalChargingValue ?: if (path.endsWith("input_suspend")) "0" else "1"
+            val restoreVal = originalChargingValue ?: when {
+                path == MTK_CURRENT_CMD_PATH -> "0 0"
+                path.endsWith("input_suspend") || path.endsWith("disable_charger") -> "0"
+                else -> "1"
+            }
             val res = rootManager.writeAllowlistedSysfs(DeviceInterfaceKind.CHARGING_CONTROL, path, restoreVal)
             if (res.isSuccess) {
                 chargingModified = false
@@ -315,13 +325,17 @@ class DeviceController(
             "/sys/class/backlight/panel0-backlight/brightness"
         )
 
+        const val MTK_CURRENT_CMD_PATH = "/proc/mtk_battery_cmd/current_cmd"
+
         val CHARGING_CANDIDATES = listOf(
             "/sys/class/power_supply/mtk-master-charger/charging_enabled",
             "/sys/class/power_supply/mtk-master-charger/input_suspend",
             "/sys/class/power_supply/charger/charging_enabled",
             "/sys/class/power_supply/charger/input_suspend",
             "/sys/class/power_supply/battery/charging_enabled",
-            "/sys/class/power_supply/battery/input_suspend"
+            "/sys/class/power_supply/battery/input_suspend",
+            MTK_CURRENT_CMD_PATH,
+            "/sys/devices/platform/charger/tran_aichg_disable_charger"
         )
     }
 }

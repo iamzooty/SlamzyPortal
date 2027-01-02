@@ -65,12 +65,12 @@ object RootCommandAllowlist {
     private val DATA_DIR_REGEX = Regex(
         "^(/data/user(_de)?/[0-9]+/|/data/data/|/data/local/tmp/)[a-zA-Z0-9_./+=~-]+$"
     )
-    private val SYSFS_VALUE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
+    private val SYSFS_VALUE_REGEX = Regex("^[a-zA-Z0-9._-]+( [a-zA-Z0-9._-]+)?$")
     private val SYSFS_BACKLIGHT_REGEX = Regex(
         "^(/sys/class/leds/lcd-backlight/|/sys/class/backlight/)[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
     )
     private val SYSFS_CHARGING_REGEX = Regex(
-        "^/sys/class/power_supply/(battery|mtk-master-charger|charger)/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
+        "^(/sys/class/power_supply/(battery|mtk-master-charger|charger)/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*|/proc/mtk_battery_cmd/current_cmd|/sys/devices/platform/charger/tran_aichg_disable_charger)$"
     )
     private val SYSFS_USB_GADGET_REGEX = Regex(
         "^(/config/usb_gadget/|/sys/class/android_usb/)[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"

@@ -140,7 +140,8 @@ class NodeAoaTransport(
                 return null
             }
             onStatus("AOA: Host ready magic received on $DEV_USB_ACCESSORY!")
-            return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
+            val filteredInput = AoaMagicFilteringInputStream(input, AOA_READY_MAGIC)
+            return StreamTransportChannel(TransportMode.USB_AOA, filteredInput, output) {
                 runCatching { input.close() }
                 runCatching { output.close() }
                 runCatching { pfd.close() }
@@ -166,7 +167,8 @@ class NodeAoaTransport(
             return null
         }
         onStatus("AOA: Host ready magic received via Os.open!")
-        return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
+        val filteredInput = AoaMagicFilteringInputStream(input, AOA_READY_MAGIC)
+        return StreamTransportChannel(TransportMode.USB_AOA, filteredInput, output) {
             runCatching { input.close() }
             runCatching { output.close() }
             runCatching { Os.close(rawFd) }
@@ -252,13 +254,86 @@ class NodeAoaTransport(
             return null
         }
         onStatus("AOA: Host ready magic received on UsbManager accessory!")
-        return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
+        val filteredInput = AoaMagicFilteringInputStream(input, AOA_READY_MAGIC)
+        return StreamTransportChannel(TransportMode.USB_AOA, filteredInput, output) {
             runCatching { input.close() }
             runCatching { output.close() }
             runCatching { pfd.close() }
             if (activePfd === pfd) {
                 activePfd = null
             }
+        }
+    }
+
+    /**
+     * Strips any extra 4-byte Host-first ready-sync pulses ("SLMZ") that arrive before the first
+     * real PortalFrame (`0x53 0x4C 0x01 ...`), preventing repeated sync pulses from corrupting
+     * `PortalFrame.readFromStream`.
+     */
+    private class AoaMagicFilteringInputStream(
+        private val raw: java.io.InputStream,
+        private val magic: ByteArray
+    ) : java.io.InputStream() {
+        private var headerSynced = false
+        private val buffer = ByteArray(16384)
+        private var pos = 0
+        private var limit = 0
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            val n = read(one, 0, 1)
+            return if (n <= 0) -1 else one[0].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (headerSynced && pos >= limit) {
+                return raw.read(b, off, len)
+            }
+            while (!headerSynced) {
+                // Ensure we have at least 4 bytes buffered to inspect for repeated "SLMZ"
+                while (limit - pos < magic.size) {
+                    if (pos > 0 && limit > pos) {
+                        System.arraycopy(buffer, pos, buffer, 0, limit - pos)
+                        limit -= pos
+                        pos = 0
+                    } else if (pos >= limit) {
+                        pos = 0
+                        limit = 0
+                    }
+                    val n = raw.read(buffer, limit, buffer.size - limit)
+                    if (n <= 0) {
+                        if (limit > pos) {
+                            headerSynced = true
+                            break
+                        }
+                        return -1
+                    }
+                    limit += n
+                }
+                if (limit - pos >= magic.size &&
+                    buffer[pos] == magic[0] &&
+                    buffer[pos + 1] == magic[1] &&
+                    buffer[pos + 2] == magic[2] &&
+                    buffer[pos + 3] == magic[3]
+                ) {
+                    pos += magic.size
+                } else {
+                    headerSynced = true
+                }
+            }
+            val avail = limit - pos
+            if (avail > 0) {
+                val toCopy = minOf(avail, len)
+                System.arraycopy(buffer, pos, b, off, toCopy)
+                pos += toCopy
+                return toCopy
+            }
+            return raw.read(b, off, len)
+        }
+
+        override fun close() {
+            raw.close()
         }
     }
 
