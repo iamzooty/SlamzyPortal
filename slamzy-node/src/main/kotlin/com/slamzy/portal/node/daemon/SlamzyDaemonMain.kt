@@ -212,10 +212,18 @@ object SlamzyDaemonMain {
 
                     if (!isUpdate || activeCaptureMode != negotiation.captureMode) {
                         val capRes = capturer.startCapture(negotiation.captureMode, surface, actualW, actualH)
+                        if (capRes.isFailure) {
+                            val err = capRes.exceptionOrNull()
+                            log("CRITICAL: Headless capture failed: ${err?.javaClass?.simpleName}: ${err?.message}")
+                        }
                         activeCaptureMode = capRes.getOrDefault(negotiation.captureMode)
                     } else {
                         if (!capturer.updateSurfaceAndProjection(surface, actualW, actualH)) {
-                            capturer.startCapture(negotiation.captureMode, surface, actualW, actualH)
+                            val capRes = capturer.startCapture(negotiation.captureMode, surface, actualW, actualH)
+                            if (capRes.isFailure) {
+                                val err = capRes.exceptionOrNull()
+                                log("CRITICAL: Headless capture restart failed: ${err?.javaClass?.simpleName}: ${err?.message}")
+                            }
                         }
                     }
                     log("Streaming ${actualW}x${actualH}@${actualFps}fps (${actualCodec.name}, ${encoder.activeEncoderName}, mode=$activeCaptureMode)")
@@ -422,6 +430,7 @@ object SlamzyDaemonMain {
     }
 
     private fun log(msg: String) {
+        runCatching { android.util.Log.i("SlamzyDaemon", msg) }
         println(msg)
         System.out.flush()
     }

@@ -131,7 +131,15 @@ class NodeAoaTransport(
             val fd = pfd.fileDescriptor
             val input = FileInputStream(fd)
             val output = FileOutputStream(fd)
-            onStatus("AOA: Opened $DEV_USB_ACCESSORY (single O_RDWR FD)")
+            onStatus("AOA: Opened $DEV_USB_ACCESSORY (O_RDWR); waiting for Host ready magic...")
+            if (!awaitHostReadyMagic(input)) {
+                runCatching { input.close() }
+                runCatching { output.close() }
+                runCatching { pfd.close() }
+                if (activePfd === pfd) activePfd = null
+                return null
+            }
+            onStatus("AOA: Host ready magic received on $DEV_USB_ACCESSORY!")
             return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
                 runCatching { input.close() }
                 runCatching { output.close() }
@@ -149,7 +157,15 @@ class NodeAoaTransport(
         activeRawFd = rawFd
         val input = FileInputStream(rawFd)
         val output = FileOutputStream(rawFd)
-        onStatus("AOA: Opened $DEV_USB_ACCESSORY via Os.open(O_RDWR)")
+        onStatus("AOA: Opened $DEV_USB_ACCESSORY via Os.open(O_RDWR); waiting for Host ready magic...")
+        if (!awaitHostReadyMagic(input)) {
+            runCatching { input.close() }
+            runCatching { output.close() }
+            runCatching { Os.close(rawFd) }
+            if (activeRawFd === rawFd) activeRawFd = null
+            return null
+        }
+        onStatus("AOA: Host ready magic received via Os.open!")
         return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
             runCatching { input.close() }
             runCatching { output.close() }
@@ -158,6 +174,36 @@ class NodeAoaTransport(
                 activeRawFd = null
             }
         }
+    }
+
+    /**
+     * Linux `f_accessory` returns ENODEV/EIO if the gadget writes before the USB Host has
+     * finished claiming the AOA bulk interface. Waiting for the 4-byte Host-first magic ("SLMZ")
+     * guarantees the bulk pipe is active in both directions before Node sends AUTH_CHALLENGE.
+     */
+    private fun awaitHostReadyMagic(input: FileInputStream): Boolean {
+        val buf = ByteArray(64)
+        var matched = 0
+        while (running.get() && isAccessoryGadgetActive()) {
+            val n = try {
+                input.read(buf)
+            } catch (_: Exception) {
+                return false
+            }
+            if (n <= 0) return false
+            for (i in 0 until n) {
+                val b = buf[i]
+                if (b == AOA_READY_MAGIC[matched]) {
+                    matched++
+                    if (matched == AOA_READY_MAGIC.size) {
+                        return true
+                    }
+                } else {
+                    matched = if (b == AOA_READY_MAGIC[0]) 1 else 0
+                }
+            }
+        }
+        return false
     }
 
     private fun tryOpenFunctionFsChannel(): TransportChannel? {
@@ -210,5 +256,6 @@ class NodeAoaTransport(
 
     companion object {
         const val DEV_USB_ACCESSORY = "/dev/usb_accessory"
+        val AOA_READY_MAGIC = byteArrayOf(0x53, 0x4C, 0x4D, 0x5A) // "SLMZ"
     }
 }

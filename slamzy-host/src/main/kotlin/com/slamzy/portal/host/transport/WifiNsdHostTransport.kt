@@ -144,7 +144,6 @@ class WifiNsdHostTransport(
         timeoutMs: Long
     ): Pair<String, Int>? {
         val result = CompletableDeferred<Pair<String, Int>?>()
-        val executor = Executors.newSingleThreadExecutor()
         val activeCleanups = Collections.synchronizedList(ArrayList<() -> Unit>())
 
         val discoveryListener = object : NsdManager.DiscoveryListener {
@@ -161,7 +160,7 @@ class WifiNsdHostTransport(
                 if (result.isCompleted) return
                 val serviceType = serviceInfo.serviceType ?: ""
                 if (!serviceType.contains(ConnectionConstants.MDNS_NSD_TYPE)) return
-                resolveEndpoint(manager, serviceInfo, executor, activeCleanups) { host, port ->
+                resolveEndpoint(manager, serviceInfo, nsdCallbackExecutor, activeCleanups) { host, port ->
                     if (!result.isCompleted) {
                         onLog("Wi-Fi NSD: Resolved mDNS endpoint $host:$port")
                         result.complete(host to port)
@@ -187,7 +186,6 @@ class WifiNsdHostTransport(
                 copy
             }
             cleanupsSnapshot.forEach { cleanup -> runCatching { cleanup() } }
-            executor.shutdown()
         }
     }
 
@@ -309,6 +307,13 @@ class WifiNsdHostTransport(
     companion object {
         const val UDP_DISCOVERY_PROBE = "SLAMZY_DISCOVER_V1"
         private val PORT_REGEX = Regex("""(?:port\s*[=:]\s*|:)(\d{2,5})""", RegexOption.IGNORE_CASE)
+
+        // Shared daemon executor: Android 14+ NsdManager delivers onServiceInfoCallbackUnregistered
+        // asynchronously after unregisterServiceInfoCallback(), so shutting down a per-call executor
+        // crashes ConnectivityThread with RejectedExecutionException.
+        private val nsdCallbackExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "slamzy-nsd-callback").apply { isDaemon = true }
+        }
 
         internal fun collectWifiBroadcastTargets(): List<InetAddress> {
             val broadcasts = LinkedHashSet<InetAddress>()

@@ -92,15 +92,17 @@ class HostMainActivity : AppCompatActivity() {
                 "HW Decoders: $codecLines"
 
         val maxSliderFps = max(displayProfile.maxRefreshRateHz, 165).toFloat()
+        binding.sliderTargetFps.stepSize = 1f
         binding.sliderTargetFps.valueFrom = 30f
         binding.sliderTargetFps.valueTo = maxSliderFps
         if (binding.swAutoFps.isChecked) {
-            binding.sliderTargetFps.value = displayProfile.maxRefreshRateHz.toFloat()
-                .coerceIn(30f, maxSliderFps)
+            binding.sliderTargetFps.value = displayProfile.maxRefreshRateHz
+                .coerceIn(30, maxSliderFps.toInt())
+                .toFloat()
         } else {
             binding.sliderTargetFps.value = binding.sliderTargetFps.value
-                .coerceIn(30f, maxSliderFps)
                 .roundToInt()
+                .coerceIn(30, maxSliderFps.toInt())
                 .toFloat()
         }
         updateFpsText()

@@ -1,6 +1,7 @@
 package com.slamzy.portal.host.ui
 
 import android.annotation.SuppressLint
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -168,6 +169,14 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val safeH = heightPx.coerceAtLeast(1)
         streamWidthPx.set(safeW)
         streamHeightPx.set(safeH)
+        val targetOrientation = if (safeH > safeW) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
+        }
         binding.streamSurfaceView.updateStreamDimensions(safeW, safeH)
         binding.hostInputCaptureView.updateStreamDimensions(safeW, safeH)
     }
@@ -197,6 +206,8 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         binding.btnHudSettings.setOnClickListener {
+            if (isFinishing || isDestroyed) return@setOnClickListener
+            if (supportFragmentManager.findFragmentByTag("node_settings") != null) return@setOnClickListener
             val sheet = NodeSettingsBottomSheet().apply {
                 onApplySettings = { updated ->
                     activityScope.launch(Dispatchers.IO) {
@@ -212,7 +223,7 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
             }
-            sheet.show(supportFragmentManager, "node_settings")
+            runCatching { sheet.show(supportFragmentManager, "node_settings") }
         }
 
         // Draggable + tap-to-collapse on HUD grip
@@ -391,22 +402,9 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             referenceVideoTimestampUs = videoDecoder.latestVideoTimestampUs
                         )
                     },
-                    onTelemetry = { snapshot ->
-                        val enriched = snapshot.copy(
-                            fps = if (videoDecoder.currentMeasuredFps > 0f) {
-                                videoDecoder.currentMeasuredFps
-                            } else {
-                                snapshot.fps
-                            },
-                            estimatedLatencyMs = if (orch.stateMachine.estimatedRttMs > 0) {
-                                orch.stateMachine.estimatedRttMs
-                            } else {
-                                snapshot.estimatedLatencyMs
-                            }
-                        )
-                        activityScope.launch(Dispatchers.Main) {
-                            updateTelemetryUi(enriched)
-                        }
+                    onTelemetry = { _ ->
+                        // Host's own 500ms telemetry loop is the single authoritative real-time HUD source
+                        // (avoids alternating Node encoder vs Host decoder readings).
                     },
                     onStreamStopped = { reason ->
                         activityScope.launch(Dispatchers.Main) {
@@ -482,15 +480,15 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         telemetryJob = activityScope.launch(Dispatchers.IO) {
             var lastSampleMs = System.currentTimeMillis()
             while (isActive && !tearingDown.get()) {
-                delay(1_000L)
+                delay(500L)
                 val now = System.currentTimeMillis()
-                val elapsedSec = ((now - lastSampleMs).coerceAtLeast(200L)) / 1000f
+                val elapsedSec = ((now - lastSampleMs).coerceAtLeast(100L)) / 1000f
                 lastSampleMs = now
                 val bytes = inboundMediaBytes.getAndSet(0L)
                 val bitrateMbps = (bytes * 8f) / (elapsedSec * 1_000_000f)
 
                 val snapshot = TelemetrySnapshot(
-                    fps = videoDecoder.currentMeasuredFps,
+                    fps = videoDecoder.liveFps(),
                     bitrateMbps = bitrateMbps,
                     transportMode = orch.activeMode ?: TransportMode.WIFI_NSD,
                     estimatedLatencyMs = orch.stateMachine.estimatedRttMs,

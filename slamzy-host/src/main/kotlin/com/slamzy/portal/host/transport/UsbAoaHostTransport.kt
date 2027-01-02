@@ -271,6 +271,20 @@ class UsbAoaHostTransport(
                 "(IN=0x${inEp!!.address.toString(16)} OUT=0x${outEp!!.address.toString(16)})"
         )
 
+        // Send 4-byte Host-first ready magic ("SLMZ") so Node's /dev/usb_accessory knows
+        // the bulk pipe is claimed and ready before Node writes AUTH_CHALLENGE.
+        val readyMagic = byteArrayOf(0x53, 0x4C, 0x4D, 0x5A)
+        var syncSent = false
+        for (attempt in 1..6) {
+            val written = conn.bulkTransfer(outEp, readyMagic, readyMagic.size, 800)
+            if (written == readyMagic.size) {
+                syncSent = true
+                break
+            }
+            Thread.sleep(200L)
+        }
+        onLog("USB: AOA ready magic sent=$syncSent")
+
         return UsbAoaBulkChannel(
             context = context,
             device = device,

@@ -36,10 +36,20 @@ class VideoDecoderSurfaceController {
 
     private val renderedFramesWindow = AtomicInteger(0)
     private val lastFpsSampleMs = AtomicLong(System.currentTimeMillis())
+    private val lastRenderedFrameMs = AtomicLong(0L)
 
     @Volatile
     var currentMeasuredFps: Float = 0f
         private set
+
+    fun liveFps(): Float {
+        val lastFrame = lastRenderedFrameMs.get()
+        if (lastFrame == 0L || System.currentTimeMillis() - lastFrame > 1500L) {
+            currentMeasuredFps = 0f
+            return 0f
+        }
+        return currentMeasuredFps
+    }
 
     @Volatile
     var latestVideoTimestampUs: Long = 0L
@@ -248,11 +258,12 @@ class VideoDecoderSurfaceController {
     }
 
     private fun updateFpsCounter() {
-        val count = renderedFramesWindow.incrementAndGet()
         val now = System.currentTimeMillis()
+        lastRenderedFrameMs.set(now)
+        val count = renderedFramesWindow.incrementAndGet()
         val last = lastFpsSampleMs.get()
         val elapsed = now - last
-        if (elapsed >= 1000L && lastFpsSampleMs.compareAndSet(last, now)) {
+        if (elapsed >= 500L && lastFpsSampleMs.compareAndSet(last, now)) {
             val frames = renderedFramesWindow.getAndSet(0)
             currentMeasuredFps = (frames * 1000f) / elapsed.coerceAtLeast(1L)
         } else if (count == 1 && currentMeasuredFps == 0f) {

@@ -4,9 +4,11 @@ import android.content.Context
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import com.slamzy.portal.core.display.CaptureMode
@@ -162,6 +164,10 @@ class HeadlessDisplayCapturer(
             if (scRes.isSuccess) {
                 return Result.success(CaptureMode.MIRROR)
             }
+            Log.w(
+                "SlamzyDaemon",
+                "SurfaceControl mirror failed: ${scRes.exceptionOrNull()?.javaClass?.simpleName}: ${scRes.exceptionOrNull()?.message}"
+            )
         }
 
         val vdRes = startVirtualDisplay(
@@ -260,29 +266,70 @@ class HeadlessDisplayCapturer(
         streamWidth: Int,
         streamHeight: Int
     ): Result<Unit> = runCatching {
-        val scClass = Class.forName("android.view.SurfaceControl")
-        val createDisplay = scClass.getMethod(
-            "createDisplay",
-            String::class.java,
-            Boolean::class.javaPrimitiveType
-        )
-        val token = createDisplay.invoke(null, "slamzy-mirror", true) as? IBinder
-            ?: throw IllegalStateException("SurfaceControl.createDisplay returned null")
-
-        try {
-            applySurfaceControlState(
-                token = token,
-                surface = surface,
-                sourceWidth = sourceWidth,
-                sourceHeight = sourceHeight,
-                streamWidth = streamWidth,
-                streamHeight = streamHeight
-            )
-            surfaceControlDisplayToken = token
-        } catch (t: Throwable) {
-            runCatching { scClass.getMethod("destroyDisplay", IBinder::class.java).invoke(null, token) }
-            throw t
+        // Android 12+ (API 31+) rejects SurfaceControl.createDisplay(..., secure = true) unless called
+        // by system/graphics with CAPTURE_SECURE_VIDEO_OUTPUT; try secure=false first on API 31+ (scrcpy pattern).
+        val secureOrder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(false, true)
+        } else {
+            listOf(true, false)
         }
+        var lastError: Throwable? = null
+        var createdToken: IBinder? = null
+
+        for (secure in secureOrder) {
+            try {
+                val token = createSurfaceControlDisplayToken("slamzy-mirror", secure)
+                if (token != null) {
+                    applySurfaceControlState(
+                        token = token,
+                        surface = surface,
+                        sourceWidth = sourceWidth,
+                        sourceHeight = sourceHeight,
+                        streamWidth = streamWidth,
+                        streamHeight = streamHeight
+                    )
+                    createdToken = token
+                    Log.i("SlamzyDaemon", "SurfaceControl mirror started (secure=$secure, ${sourceWidth}x${sourceHeight} -> ${streamWidth}x${streamHeight})")
+                    break
+                }
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w("SlamzyDaemon", "SurfaceControl.createDisplay(secure=$secure) failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+
+        val token = createdToken
+            ?: throw (lastError ?: IllegalStateException("SurfaceControl.createDisplay returned null"))
+        surfaceControlDisplayToken = token
+    }
+
+    private fun createSurfaceControlDisplayToken(name: String, secure: Boolean): IBinder? {
+        // 1. Standard Android 10-13 SurfaceControl.createDisplay(String, boolean)
+        val scResult = runCatching {
+            val scClass = Class.forName("android.view.SurfaceControl")
+            val createDisplay = scClass.getMethod(
+                "createDisplay",
+                String::class.java,
+                Boolean::class.javaPrimitiveType
+            )
+            createDisplay.invoke(null, name, secure) as? IBinder
+        }
+        scResult.getOrNull()?.let { return it }
+
+        // 2. Android 14+ com.android.server.display.DisplayControl.createDisplay(String, boolean)
+        val dcResult = runCatching {
+            val dcClass = Class.forName("com.android.server.display.DisplayControl")
+            val createDisplay = dcClass.getMethod(
+                "createDisplay",
+                String::class.java,
+                Boolean::class.javaPrimitiveType
+            )
+            createDisplay.invoke(null, name, secure) as? IBinder
+        }
+        dcResult.getOrNull()?.let { return it }
+
+        throw (scResult.exceptionOrNull() ?: dcResult.exceptionOrNull()
+            ?: IllegalStateException("createDisplay unavailable"))
     }
 
     private fun applySurfaceControlState(

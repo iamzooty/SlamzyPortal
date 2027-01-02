@@ -60,17 +60,19 @@ class NodeSettingsBottomSheet : BottomSheetDialogFragment() {
         }
 
         // FPS
+        val safeMaxSliderFps = maxSliderFps.roundToInt().coerceAtLeast(165).toFloat()
+        binding.sliderSheetFps.stepSize = 1f
         binding.sliderSheetFps.valueFrom = 30f
-        binding.sliderSheetFps.valueTo = maxSliderFps
+        binding.sliderSheetFps.valueTo = safeMaxSliderFps
         val autoFps = current.fpsLimit <= 0
         binding.swSheetAutoFps.isChecked = autoFps
         binding.sliderSheetFps.isEnabled = !autoFps
         val initialFps = if (autoFps) {
-            (negotiated?.targetFps ?: 144).toFloat().coerceIn(30f, maxSliderFps)
+            (negotiated?.targetFps ?: 120).coerceIn(30, safeMaxSliderFps.toInt()).toFloat()
         } else {
-            current.fpsLimit.toFloat().coerceIn(30f, maxSliderFps)
+            current.fpsLimit.coerceIn(30, safeMaxSliderFps.toInt()).toFloat()
         }
-        binding.sliderSheetFps.value = initialFps.roundToInt().toFloat()
+        binding.sliderSheetFps.value = initialFps
         updateFpsLabel()
 
         binding.swSheetAutoFps.setOnCheckedChangeListener { _, isChecked ->
