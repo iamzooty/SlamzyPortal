@@ -9,24 +9,30 @@ enum class DeviceInterfaceKind {
 
 sealed class ValidatedRootOperation {
     object VerifyRootIdentity : ValidatedRootOperation()
+    object CheckUinputNode : ValidatedRootOperation()
     data class ProbeInterface(val kind: DeviceInterfaceKind) : ValidatedRootOperation()
-    data class SetDisplaySize(val widthPx: Int, val heightPx: Int) : ValidatedRootOperation()
-    object ResetDisplaySize : ValidatedRootOperation()
-    data class SetDisplayDensity(val dpi: Int) : ValidatedRootOperation()
-    object ResetDisplayDensity : ValidatedRootOperation()
-    object QueryDisplayConfig : ValidatedRootOperation()
-    object QueryDisplayDensity : ValidatedRootOperation()
+    data class GrantAppPermission(
+        val packageName: String,
+        val permission: String
+    ) : ValidatedRootOperation()
+
     data class SetScreenBrightness(val level: Int) : ValidatedRootOperation()
     data class SetScreenBlank(val blanked: Boolean) : ValidatedRootOperation()
     data class SetChargingEnabled(val enabled: Boolean) : ValidatedRootOperation()
-    data class SetUsbAoaGadget(val enabled: Boolean) : ValidatedRootOperation()
+    data class SetUsbFunction(val function: String) : ValidatedRootOperation()
+    data class StartDaemonAppProcess(
+        val apkPath: String,
+        val nativeLibDir: String,
+        val dataDir: String,
+        val use64Bit: Boolean = true
+    ) : ValidatedRootOperation()
+
+    object KillDaemonProcess : ValidatedRootOperation()
     data class WriteSysfsControl(
         val kind: DeviceInterfaceKind,
         val path: String,
         val value: String
     ) : ValidatedRootOperation()
-
-    object CheckUinputNode : ValidatedRootOperation()
 }
 
 data class RootCommandSpec(
@@ -35,16 +41,32 @@ data class RootCommandSpec(
 )
 
 object RootCommandAllowlist {
-    private val WIDTH_HEIGHT_RANGE = 320..4096
-    private val DPI_RANGE = 120..640
     private val BRIGHTNESS_RANGE = 0..255
+    private val ALLOWED_USB_FUNCTIONS = setOf(
+        "mtp",
+        "rndis",
+        "rndis,adb",
+        "accessory",
+        "accessory,adb"
+    )
     private val SHELL_METACHARS = charArrayOf(';', '|', '&', '$', '`', '>', '<', '\n', '\r', '\u0000')
+    private val PACKAGE_NAME_REGEX = Regex("^com\\.slamzy\\.portal\\.[a-zA-Z0-9_.]+$")
+    private val PERMISSION_REGEX = Regex("^android\\.permission\\.[A-Z0-9_]+$")
+    private val APK_PATH_REGEX = Regex(
+        "^(/data/app/|/data/local/tmp/|/system/|/vendor/|/product/)[a-zA-Z0-9_./+=~-]+\\.apk$"
+    )
+    private val NATIVE_LIB_DIR_REGEX = Regex(
+        "^(/data/app/|/data/local/tmp/|/system/|/vendor/|/product/)[a-zA-Z0-9_./+=~-]+$"
+    )
+    private val DATA_DIR_REGEX = Regex(
+        "^(/data/user(_de)?/[0-9]+/|/data/data/|/data/local/tmp/)[a-zA-Z0-9_./+=~-]+$"
+    )
     private val SYSFS_VALUE_REGEX = Regex("^[a-zA-Z0-9._-]+$")
     private val SYSFS_BACKLIGHT_REGEX = Regex(
         "^(/sys/class/leds/lcd-backlight/|/sys/class/backlight/)[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
     )
     private val SYSFS_CHARGING_REGEX = Regex(
-        "^/sys/class/power_supply/battery/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
+        "^/sys/class/power_supply/(battery|mtk-master-charger|charger)/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
     )
     private val SYSFS_USB_GADGET_REGEX = Regex(
         "^(/config/usb_gadget/|/sys/class/android_usb/)[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$"
@@ -62,35 +84,21 @@ object RootCommandAllowlist {
                 is ValidatedRootOperation.ProbeInterface -> when (op.kind) {
                     DeviceInterfaceKind.UINPUT -> listOf("test", "-c", "/dev/uinput")
                     DeviceInterfaceKind.BACKLIGHT -> listOf("ls", "/sys/class/backlight")
-                    DeviceInterfaceKind.CHARGING_CONTROL -> listOf("ls", "/sys/class/power_supply/battery")
+                    DeviceInterfaceKind.CHARGING_CONTROL -> listOf("ls", "/sys/class/power_supply")
                     DeviceInterfaceKind.USB_GADGET -> listOf("ls", "/config/usb_gadget")
                 }
 
-                is ValidatedRootOperation.SetDisplaySize -> {
-                    require(op.widthPx in WIDTH_HEIGHT_RANGE && op.heightPx in WIDTH_HEIGHT_RANGE) {
-                        "Display dimensions ${op.widthPx}x${op.heightPx} out of range $WIDTH_HEIGHT_RANGE"
+                is ValidatedRootOperation.GrantAppPermission -> {
+                    validateSafeToken(op.packageName, "packageName")
+                    validateSafeToken(op.permission, "permission")
+                    require(PACKAGE_NAME_REGEX.matches(op.packageName)) {
+                        "Package name '${op.packageName}' is not in com.slamzy.portal.* allowlist"
                     }
-                    listOf("wm", "size", "${op.widthPx}x${op.heightPx}")
-                }
-
-                is ValidatedRootOperation.ResetDisplaySize ->
-                    listOf("wm", "size", "reset")
-
-                is ValidatedRootOperation.SetDisplayDensity -> {
-                    require(op.dpi in DPI_RANGE) {
-                        "Display density ${op.dpi} out of range $DPI_RANGE"
+                    require(PERMISSION_REGEX.matches(op.permission)) {
+                        "Permission '${op.permission}' is not a valid android.permission.* constant"
                     }
-                    listOf("wm", "density", op.dpi.toString())
+                    listOf("pm", "grant", op.packageName, op.permission)
                 }
-
-                is ValidatedRootOperation.ResetDisplayDensity ->
-                    listOf("wm", "density", "reset")
-
-                is ValidatedRootOperation.QueryDisplayConfig ->
-                    listOf("wm", "size")
-
-                is ValidatedRootOperation.QueryDisplayDensity ->
-                    listOf("wm", "density")
 
                 is ValidatedRootOperation.SetScreenBrightness -> {
                     require(op.level in BRIGHTNESS_RANGE) {
@@ -112,8 +120,45 @@ object RootCommandAllowlist {
                 is ValidatedRootOperation.SetChargingEnabled ->
                     listOf("dumpsys", "battery", if (op.enabled) "reset" else "unplug")
 
-                is ValidatedRootOperation.SetUsbAoaGadget ->
-                    listOf("setprop", "sys.usb.config", if (op.enabled) "accessory,adb" else "mtp")
+                is ValidatedRootOperation.SetUsbFunction -> {
+                    validateSafeToken(op.function, "usb function")
+                    require(op.function in ALLOWED_USB_FUNCTIONS) {
+                        "USB function '${op.function}' not in allowlist $ALLOWED_USB_FUNCTIONS"
+                    }
+                    listOf("svc", "usb", "setFunctions", op.function)
+                }
+
+                is ValidatedRootOperation.StartDaemonAppProcess -> {
+                    validateSafePath(op.apkPath, "apkPath")
+                    validateSafePath(op.nativeLibDir, "nativeLibDir")
+                    validateSafePath(op.dataDir, "dataDir")
+                    require(APK_PATH_REGEX.matches(op.apkPath)) {
+                        "APK path '${op.apkPath}' not allowlisted"
+                    }
+                    require(NATIVE_LIB_DIR_REGEX.matches(op.nativeLibDir)) {
+                        "Native lib dir '${op.nativeLibDir}' not allowlisted"
+                    }
+                    require(DATA_DIR_REGEX.matches(op.dataDir)) {
+                        "Data dir '${op.dataDir}' not allowlisted"
+                    }
+                    val binary = if (op.use64Bit) {
+                        "/system/bin/app_process64"
+                    } else {
+                        "/system/bin/app_process"
+                    }
+                    listOf(
+                        binary,
+                        "-Djava.class.path=${op.apkPath}",
+                        "/system/bin",
+                        "--nice-name=slamzy_node_daemon",
+                        "com.slamzy.portal.node.daemon.SlamzyDaemonMain",
+                        "--native-lib-dir=${op.nativeLibDir}",
+                        "--data-dir=${op.dataDir}"
+                    )
+                }
+
+                is ValidatedRootOperation.KillDaemonProcess ->
+                    listOf("pkill", "-f", "SlamzyDaemonMain")
 
                 is ValidatedRootOperation.WriteSysfsControl -> {
                     validateSysfsWrite(op.kind, op.path, op.value)
@@ -158,25 +203,15 @@ object RootCommandAllowlist {
                 "check_uinput_node" -> ValidatedRootOperation.CheckUinputNode
                 "probe_interface" -> {
                     val kindRaw = params["kind"] ?: throw IllegalArgumentException("Missing 'kind' param")
-                    val kind = parseInterfaceKind(kindRaw)
-                    ValidatedRootOperation.ProbeInterface(kind)
+                    ValidatedRootOperation.ProbeInterface(parseInterfaceKind(kindRaw))
                 }
-                "set_display_size" -> {
-                    val w = params["width"]?.toIntOrNull()
-                        ?: throw IllegalArgumentException("Invalid or missing 'width'")
-                    val h = params["height"]?.toIntOrNull()
-                        ?: throw IllegalArgumentException("Invalid or missing 'height'")
-                    ValidatedRootOperation.SetDisplaySize(w, h)
+                "grant_app_permission" -> {
+                    val pkg = params["packageName"]
+                        ?: throw IllegalArgumentException("Missing 'packageName' param")
+                    val perm = params["permission"]
+                        ?: throw IllegalArgumentException("Missing 'permission' param")
+                    ValidatedRootOperation.GrantAppPermission(pkg, perm)
                 }
-                "reset_display_size" -> ValidatedRootOperation.ResetDisplaySize
-                "set_display_density" -> {
-                    val dpi = params["dpi"]?.toIntOrNull()
-                        ?: throw IllegalArgumentException("Invalid or missing 'dpi'")
-                    ValidatedRootOperation.SetDisplayDensity(dpi)
-                }
-                "reset_display_density" -> ValidatedRootOperation.ResetDisplayDensity
-                "query_display_config" -> ValidatedRootOperation.QueryDisplayConfig
-                "query_display_density" -> ValidatedRootOperation.QueryDisplayDensity
                 "set_screen_brightness" -> {
                     val level = params["level"]?.toIntOrNull()
                         ?: throw IllegalArgumentException("Invalid or missing 'level'")
@@ -190,10 +225,22 @@ object RootCommandAllowlist {
                     val enabled = parseBooleanStrict(params["enabled"], "enabled")
                     ValidatedRootOperation.SetChargingEnabled(enabled)
                 }
-                "set_usb_aoa_gadget" -> {
-                    val enabled = parseBooleanStrict(params["enabled"], "enabled")
-                    ValidatedRootOperation.SetUsbAoaGadget(enabled)
+                "set_usb_function" -> {
+                    val function = params["function"]
+                        ?: throw IllegalArgumentException("Missing 'function' param")
+                    ValidatedRootOperation.SetUsbFunction(function)
                 }
+                "start_daemon_app_process" -> {
+                    val apkPath = params["apkPath"]
+                        ?: throw IllegalArgumentException("Missing 'apkPath' param")
+                    val nativeLibDir = params["nativeLibDir"]
+                        ?: throw IllegalArgumentException("Missing 'nativeLibDir' param")
+                    val dataDir = params["dataDir"]
+                        ?: throw IllegalArgumentException("Missing 'dataDir' param")
+                    val use64Bit = params["use64Bit"]?.let { parseBooleanStrict(it, "use64Bit") } ?: true
+                    ValidatedRootOperation.StartDaemonAppProcess(apkPath, nativeLibDir, dataDir, use64Bit)
+                }
+                "kill_daemon_process" -> ValidatedRootOperation.KillDaemonProcess
                 "write_sysfs_control" -> {
                     val kindRaw = params["kind"] ?: throw IllegalArgumentException("Missing 'kind' param")
                     val kind = parseInterfaceKind(kindRaw)
@@ -211,12 +258,25 @@ object RootCommandAllowlist {
         )
     }
 
-    private fun validateSysfsWrite(kind: DeviceInterfaceKind, path: String, value: String) {
-        require(!containsShellMetachars(path) && !containsShellMetachars(value)) {
-            "Shell metacharacters rejected in sysfs control"
+    private fun validateSafeToken(value: String, fieldName: String) {
+        require(value.isNotEmpty()) { "$fieldName must not be empty" }
+        require(!containsShellMetachars(value)) {
+            "Shell metacharacters rejected in $fieldName"
         }
-        require(!path.contains("..") && !path.contains(' ')) {
-            "Path traversal or whitespace rejected in sysfs path: $path"
+        require(!value.contains("..") && !value.any { it.isWhitespace() }) {
+            "Traversal or whitespace rejected in $fieldName"
+        }
+    }
+
+    private fun validateSafePath(path: String, fieldName: String) {
+        validateSafeToken(path, fieldName)
+        require(path.startsWith("/")) { "$fieldName must be an absolute path: $path" }
+    }
+
+    private fun validateSysfsWrite(kind: DeviceInterfaceKind, path: String, value: String) {
+        validateSafePath(path, "sysfs path")
+        require(!containsShellMetachars(value)) {
+            "Shell metacharacters rejected in sysfs value"
         }
         require(SYSFS_VALUE_REGEX.matches(value)) {
             "Invalid sysfs value: $value"

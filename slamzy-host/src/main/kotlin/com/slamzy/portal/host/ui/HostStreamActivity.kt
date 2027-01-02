@@ -1,14 +1,15 @@
 package com.slamzy.portal.host.ui
 
+import android.annotation.SuppressLint
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
-import android.widget.Button
-import android.widget.TextView
+import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.input.InputProtocol
 import com.slamzy.portal.core.input.TouchAction
@@ -19,10 +20,9 @@ import com.slamzy.portal.core.session.ConnectionState
 import com.slamzy.portal.core.session.TelemetrySnapshot
 import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportMode
-import com.slamzy.portal.host.R
+import com.slamzy.portal.host.databinding.ActivityHostStreamBinding
 import com.slamzy.portal.host.display.AudioOutputPlayer
 import com.slamzy.portal.host.display.VideoDecoderSurfaceController
-import com.slamzy.portal.host.input.HostInputCaptureView
 import com.slamzy.portal.host.transport.HostTransportOrchestrator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,26 +35,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
+    private lateinit var binding: ActivityHostStreamBinding
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var streamLoopJob: Job? = null
     private var heartbeatJob: Job? = null
     private var telemetryJob: Job? = null
     private var inputWriterJob: Job? = null
 
-    private lateinit var streamSurfaceView: SurfaceView
-    private lateinit var hostInputCaptureView: HostInputCaptureView
-    private lateinit var tvInWindowTelemetry: TextView
-    private lateinit var btnStreamDisconnect: Button
-
     private val videoDecoder = VideoDecoderSurfaceController()
     private val audioPlayer = AudioOutputPlayer()
-    private var floatingHud: HostFloatingTelemetryHud? = null
 
     private var orchestrator: HostTransportOrchestrator? = null
     private val tearingDown = AtomicBoolean(false)
@@ -62,10 +59,8 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val inboundMediaBytes = AtomicLong(0L)
     private val streamWidthPx = AtomicInteger(1920)
     private val streamHeightPx = AtomicInteger(1080)
+    private var hudCollapsed = false
 
-    // Ordered outbound input dispatch:
-    // - Bounded capacity=64 DROP_OLDEST for continuous motion frames
-    // - Unlimited/guaranteed critical queue drained in FIFO coordination by a single writer coroutine
     private data class QueuedInput(val frame: PortalFrame, val critical: Boolean)
     private val motionInputChannel = Channel<PortalFrame>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val criticalInputChannel = Channel<PortalFrame>(capacity = Channel.UNLIMITED)
@@ -75,7 +70,8 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_host_stream)
+        binding = ActivityHostStreamBinding.inflate(layoutInflater)
+        setContentView(binding.root)
         enableImmersiveFullscreen()
 
         orchestrator = HostSessionBridge.orchestrator
@@ -85,55 +81,42 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             return
         }
 
-        streamSurfaceView = findViewById(R.id.streamSurfaceView)
-        hostInputCaptureView = findViewById(R.id.hostInputCaptureView)
-        tvInWindowTelemetry = findViewById(R.id.tvInWindowTelemetry)
-        btnStreamDisconnect = findViewById(R.id.btnStreamDisconnect)
-
         val negotiated = HostSessionBridge.negotiationResult
         val streamW = negotiated?.streamWidth ?: 1920
         val streamH = negotiated?.streamHeight ?: 1080
-        streamWidthPx.set(streamW)
-        streamHeightPx.set(streamH)
-        hostInputCaptureView.setStreamResolution(streamW, streamH)
+        applyStreamDimensions(streamW, streamH)
 
         videoDecoder.onResolutionChanged = { w, h ->
-            streamWidthPx.set(w)
-            streamHeightPx.set(h)
             runOnUiThread {
-                hostInputCaptureView.setStreamResolution(w, h)
+                applyStreamDimensions(w, h)
+            }
+        }
+        videoDecoder.onRequestKeyframe = {
+            activityScope.launch(Dispatchers.IO) {
+                orchestrator?.requestKeyframe()
+            }
+        }
+        videoDecoder.onDecoderError = { errMsg ->
+            HostSessionBridge.emitLog("Decoder: $errMsg")
+            runOnUiThread {
+                binding.tvInWindowTelemetry.text = "Decoder: $errMsg"
             }
         }
 
-        streamSurfaceView.holder.addCallback(this)
+        binding.streamSurfaceView.holder.addCallback(this)
 
-        val audioEnabled = HostSessionBridge.activeConfig?.audioEnabled ?: true
+        val audioEnabled = HostSessionBridge.currentSettings.audioEnabled &&
+            (negotiated?.audioEnabled ?: true)
         runCatching {
             audioPlayer.start(audioEnabled)
         }.onFailure { err ->
             HostSessionBridge.emitLog("Audio playback disabled: ${err.message}")
         }
 
-        if (HostSessionBridge.floatingHudEnabled) {
-            runCatching {
-                floatingHud = HostFloatingTelemetryHud(this) {
-                    requestDisconnectAndFinish("Floating HUD disconnect")
-                }.also { it.show() }
-            }
-        }
-
-        videoDecoder.onDecoderError = { errMsg ->
-            HostSessionBridge.emitLog("Decoder: $errMsg")
-            runOnUiThread {
-                tvInWindowTelemetry.text = "Decoder: $errMsg"
-            }
-        }
-
+        setupHudInteractions()
+        updateWifiBadgeVisibility()
         startInputWriterLoop()
         wireInputCallbacks()
-        btnStreamDisconnect.setOnClickListener {
-            requestDisconnectAndFinish("User pressed Disconnect")
-        }
 
         startStreamReceiveLoop()
         startHeartbeatLoop()
@@ -143,8 +126,8 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun surfaceCreated(holder: SurfaceHolder) {
         val negotiated = HostSessionBridge.negotiationResult
         val codec = negotiated?.codec ?: VideoCodec.H264
-        val width = negotiated?.streamWidth ?: 1920
-        val height = negotiated?.streamHeight ?: 1080
+        val width = streamWidthPx.get()
+        val height = streamHeightPx.get()
         videoDecoder.attachSurface(holder.surface, codec, width, height)
     }
 
@@ -152,8 +135,8 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val negotiated = HostSessionBridge.negotiationResult
         videoDecoder.updateStreamFormat(
             negotiated?.codec ?: VideoCodec.H264,
-            negotiated?.streamWidth ?: 1920,
-            negotiated?.streamHeight ?: 1080
+            streamWidthPx.get(),
+            streamHeightPx.get()
         )
     }
 
@@ -176,11 +159,110 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.hide(WindowInsetsCompat.Type.systemBars())
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun applyStreamDimensions(widthPx: Int, heightPx: Int) {
+        val safeW = widthPx.coerceAtLeast(1)
+        val safeH = heightPx.coerceAtLeast(1)
+        streamWidthPx.set(safeW)
+        streamHeightPx.set(safeH)
+        binding.streamSurfaceView.updateStreamDimensions(safeW, safeH)
+        binding.hostInputCaptureView.updateStreamDimensions(safeW, safeH)
+    }
+
+    private fun onNegotiatedConfigUpdated(result: DisplayNegotiationResult) {
+        HostSessionBridge.negotiationResult = result
+        HostSessionBridge.activeConfig = HostSessionBridge.activeConfig?.copy(
+            streamSettings = HostSessionBridge.currentSettings
+        )
+        runOnUiThread {
+            applyStreamDimensions(result.streamWidth, result.streamHeight)
+            videoDecoder.updateStreamFormat(result.codec, result.streamWidth, result.streamHeight)
+            audioPlayer.setEnabled(result.audioEnabled)
+            updateWifiBadgeVisibility()
+        }
+    }
+
+    private fun updateWifiBadgeVisibility() {
+        val isWifi = orchestrator?.activeMode == TransportMode.WIFI_NSD
+        binding.tvHudWifiBadge.visibility = if (isWifi) View.VISIBLE else View.GONE
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupHudInteractions() {
+        binding.btnStreamDisconnect.setOnClickListener {
+            requestDisconnectAndFinish("User pressed Disconnect")
+        }
+
+        binding.btnHudSettings.setOnClickListener {
+            val sheet = NodeSettingsBottomSheet().apply {
+                onApplySettings = { updated ->
+                    activityScope.launch(Dispatchers.IO) {
+                        orchestrator?.sendStreamConfigUpdate(updated)
+                        withContext(Dispatchers.Main) {
+                            audioPlayer.setEnabled(updated.audioEnabled)
+                        }
+                    }
+                }
+                onNodeAction = { action ->
+                    activityScope.launch(Dispatchers.IO) {
+                        orchestrator?.sendNodeAction(action)
+                    }
+                }
+            }
+            sheet.show(supportFragmentManager, "node_settings")
+        }
+
+        // Draggable + tap-to-collapse on HUD grip
+        var downRawX = 0f
+        var downRawY = 0f
+        var startTransX = 0f
+        var startTransY = 0f
+        var dragged = false
+
+        binding.tvHudDragToggle.setOnTouchListener { _, event ->
+            val hud = binding.inWindowHudContainer
+            val root = binding.streamRootContainer
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startTransX = hud.translationX
+                    startTransY = hud.translationY
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (abs(dx) > 8f || abs(dy) > 8f) {
+                        dragged = true
+                    }
+                    if (dragged) {
+                        val minTransX = -(root.width - hud.width - 24f).coerceAtLeast(0f)
+                        val maxTransY = (root.height - hud.height - 24f).coerceAtLeast(0f)
+                        hud.translationX = (startTransX + dx).coerceIn(minTransX, 0f)
+                        hud.translationY = (startTransY + dy).coerceIn(0f, maxTransY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragged) {
+                        hudCollapsed = !hudCollapsed
+                        binding.hudActionsGroup.visibility =
+                            if (hudCollapsed) View.GONE else View.VISIBLE
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun wireInputCallbacks() {
-        hostInputCaptureView.onTouchPacket = { packet ->
+        binding.hostInputCaptureView.onTouchPacket = { packet ->
             val critical = packet.action != TouchAction.MOVE
             enqueueInputFrame(
                 opcode = PortalOpcode.INPUT_TOUCH_EVENT,
@@ -188,14 +270,14 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 critical = critical
             )
         }
-        hostInputCaptureView.onKeyPacket = { packet ->
+        binding.hostInputCaptureView.onKeyPacket = { packet ->
             enqueueInputFrame(
                 opcode = PortalOpcode.INPUT_KEY_EVENT,
                 payload = InputProtocol.encodeKey(packet),
                 critical = true
             )
         }
-        hostInputCaptureView.onGamepadPacket = { packet ->
+        binding.hostInputCaptureView.onGamepadPacket = { packet ->
             enqueueInputFrame(
                 opcode = PortalOpcode.INPUT_GAMEPAD_EVENT,
                 payload = InputProtocol.encodeGamepad(packet),
@@ -217,7 +299,6 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         synchronized(queueLock) {
             if (!critical) {
-                // Keep non-critical motion backlog bounded to 64 while preserving exact FIFO order
                 var nonCriticalCount = pendingOrderQueue.count { !it.critical }
                 while (nonCriticalCount >= 64) {
                     val idx = pendingOrderQueue.indexOfFirst { !it.critical }
@@ -243,7 +324,6 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (pendingOrderQueue.isEmpty()) null else pendingOrderQueue.removeFirst()
                     } ?: break
 
-                    // Drain auxiliary tracking channels in lockstep
                     if (next.critical) {
                         criticalInputChannel.tryReceive()
                     } else {
@@ -257,7 +337,7 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun flushInputReleases() {
-        val bundle = hostInputCaptureView.releaseAllActiveInputs()
+        val bundle = binding.hostInputCaptureView.releaseAllActiveInputs()
         for (touch in bundle.touchReleases) {
             enqueueInputFrame(PortalOpcode.INPUT_TOUCH_EVENT, InputProtocol.encodeTouch(touch), critical = true)
         }
@@ -335,8 +415,11 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     },
                     onErrorNotice = { code, message ->
                         activityScope.launch(Dispatchers.Main) {
-                            tvInWindowTelemetry.text = "Error [$code]: $message"
+                            binding.tvInWindowTelemetry.text = "Error [$code]: $message"
                         }
+                    },
+                    onDisplayConfigUpdated = { updatedResult ->
+                        onNegotiatedConfigUpdated(updatedResult)
                     }
                 )
             }
@@ -368,7 +451,7 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 if (effect.shouldAttemptReconnect) {
                     withContext(Dispatchers.Main) {
-                        tvInWindowTelemetry.text =
+                        binding.tvInWindowTelemetry.text =
                             "Reconnecting (${orch.stateMachine.reconnectAttempt})…"
                     }
                     val cfg = HostSessionBridge.activeConfig
@@ -426,14 +509,28 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateTelemetryUi(snapshot: TelemetrySnapshot) {
-        tvInWindowTelemetry.text = HostFloatingTelemetryHud.formatTelemetryLine(snapshot)
-        floatingHud?.update(snapshot)
+        updateWifiBadgeVisibility()
+        binding.tvInWindowTelemetry.text = if (hudCollapsed) {
+            String.format(Locale.US, "%.0f FPS | %dms", snapshot.fps, snapshot.estimatedLatencyMs)
+        } else {
+            String.format(
+                Locale.US,
+                "%.0f FPS | %.1f Mbps | %s | %d ms | %dx%d | %.1f%%",
+                snapshot.fps,
+                snapshot.bitrateMbps,
+                snapshot.transportMode.name,
+                snapshot.estimatedLatencyMs,
+                snapshot.widthPx,
+                snapshot.heightPx,
+                snapshot.packetLossPercent
+            )
+        }
     }
 
     private fun requestDisconnectAndFinish(reason: String) {
         if (!tearingDown.compareAndSet(false, true)) return
         val orch = orchestrator
-        val bundle = hostInputCaptureView.releaseAllActiveInputs()
+        val bundle = binding.hostInputCaptureView.releaseAllActiveInputs()
         teardownResourcesSync()
 
         activityScope.launch(Dispatchers.IO) {
@@ -468,7 +565,5 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         writerSignal.close()
         audioPlayer.stop()
         videoDecoder.release()
-        floatingHud?.hide()
-        floatingHud = null
     }
 }

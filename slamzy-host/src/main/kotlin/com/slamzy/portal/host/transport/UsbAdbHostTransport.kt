@@ -28,8 +28,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
+import java.io.InputStream
 import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -43,9 +42,12 @@ import java.security.Signature
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.ArrayDeque
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock as lockWith
 
 internal object AdbUsbProtocol {
     const val A_CNXN = 0x4e584e43
@@ -62,7 +64,7 @@ internal object AdbUsbProtocol {
     const val ADB_VERSION = 0x01000000
     const val ADB_MAXDATA = 256 * 1024
     const val HEADER_BYTES = 24
-    const val RSA_KEY_WORDS = 64 // 2048-bit RSA = 64 x 32-bit words
+    const val RSA_KEY_WORDS = 64
 
     private val SHA1_DIGEST_INFO_PREFIX = byteArrayOf(
         0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
@@ -119,10 +121,6 @@ internal object AdbUsbProtocol {
         val dataChecksum: Int
     )
 
-    /**
-     * Encodes an RSA-2048 public key into Android adbd's 524-byte RSAPublicKey binary struct:
-     * uint32 len(64), uint32 n0inv, uint32 n[64] LE, uint32 rr[64] LE, uint32 exponent.
-     */
     fun encodeAndroidAdbPublicKeyStruct(publicKey: RSAPublicKey): ByteArray {
         val n = publicKey.modulus
         val e = publicKey.publicExponent.toInt()
@@ -157,6 +155,303 @@ internal object AdbUsbProtocol {
         sig.update(SHA1_DIGEST_INFO_PREFIX)
         sig.update(token)
         return sig.sign()
+    }
+}
+
+/**
+ * Non-blocking-enqueue bounded byte queue replacing PipedInputStream/PipedOutputStream.
+ * Ensures the USB reader thread is NEVER blocked by slow frame consumers, so ADB A_OKAY
+ * flow-control packets are always processed immediately without deadlocking.
+ */
+internal class AdbInboundByteQueue(
+    private val maxBufferedBytes: Int = 4 * 1024 * 1024
+) : InputStream() {
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private val chunks = ArrayDeque<ByteArray>()
+    private var headOffset = 0
+    private var bufferedBytes = 0
+    private var closed = false
+    @Volatile
+    var droppedChunks: Long = 0L
+        private set
+
+    fun enqueueNonBlocking(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return true
+        lock.lockWith {
+            if (closed) return false
+            if (bufferedBytes + bytes.size > maxBufferedBytes) {
+                droppedChunks++
+                return false
+            }
+            chunks.addLast(bytes)
+            bufferedBytes += bytes.size
+            notEmpty.signalAll()
+            return true
+        }
+    }
+
+    override fun read(): Int {
+        val single = ByteArray(1)
+        val n = read(single, 0, 1)
+        return if (n <= 0) -1 else single[0].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        lock.lockWith {
+            while (chunks.isEmpty() && !closed) {
+                try {
+                    notEmpty.await()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return -1
+                }
+            }
+            if (chunks.isEmpty()) return -1
+
+            var totalCopied = 0
+            while (totalCopied < len && chunks.isNotEmpty()) {
+                val head = chunks.first()
+                val avail = head.size - headOffset
+                val toCopy = minOf(avail, len - totalCopied)
+                System.arraycopy(head, headOffset, b, off + totalCopied, toCopy)
+                headOffset += toCopy
+                bufferedBytes -= toCopy
+                totalCopied += toCopy
+                if (headOffset >= head.size) {
+                    chunks.removeFirst()
+                    headOffset = 0
+                }
+            }
+            return totalCopied
+        }
+    }
+
+    override fun available(): Int = lock.lockWith { bufferedBytes }
+
+    override fun close() {
+        lock.lockWith {
+            closed = true
+            notEmpty.signalAll()
+        }
+    }
+}
+
+internal interface AdbUsbLink {
+    fun writePacket(command: Int, arg0: Int, arg1: Int, payload: ByteArray)
+    fun readPacket(timeoutMs: Int): AdbUsbProtocol.Packet?
+    fun close()
+}
+
+internal class DirectUsbAdbChannel(
+    private val link: AdbUsbLink,
+    private val keyPair: KeyPair,
+    private val targetPort: Int,
+    private val onLog: (String) -> Unit = {},
+    maxBufferedBytes: Int = 4 * 1024 * 1024
+) : TransportChannel {
+
+    override val mode: TransportMode = TransportMode.USB_ADB
+
+    private val closed = AtomicBoolean(false)
+    private val sendMutex = Mutex()
+    private val recvMutex = Mutex()
+    private val writeOkaySemaphore = Semaphore(0)
+    private val inboundQueue = AdbInboundByteQueue(maxBufferedBytes = maxBufferedBytes)
+
+    @Volatile
+    private var localId = 1
+
+    @Volatile
+    private var remoteId = 0
+
+    @Volatile
+    private var maxData = 16384
+
+    private var readerThread: Thread? = null
+
+    override val isConnected: Boolean
+        get() = !closed.get() && remoteId != 0
+
+    fun openTunnel() {
+        onLog("ADB-USB: Sending CNXN...")
+        link.writePacket(
+            AdbUsbProtocol.A_CNXN,
+            AdbUsbProtocol.ADB_VERSION,
+            AdbUsbProtocol.ADB_MAXDATA,
+            "host::slamzy-host\u0000".toByteArray(StandardCharsets.UTF_8)
+        )
+
+        var cnxnReceived = false
+        var sentSignature = false
+        var sentPublicKey = false
+        val authDeadline = System.currentTimeMillis() + 30_000L
+
+        while (System.currentTimeMillis() < authDeadline) {
+            val pkt = link.readPacket(timeoutMs = 2000) ?: continue
+            when (pkt.command) {
+                AdbUsbProtocol.A_CNXN -> {
+                    maxData = pkt.arg1.coerceIn(4096, 65536)
+                    cnxnReceived = true
+                    onLog("ADB-USB: Connected to adbd (maxData=$maxData)")
+                    break
+                }
+                AdbUsbProtocol.A_AUTH -> {
+                    if (pkt.arg0 == AdbUsbProtocol.AUTH_TYPE_TOKEN) {
+                        if (!sentSignature) {
+                            sentSignature = true
+                            onLog("ADB-USB: Signing auth token...")
+                            val sig = AdbUsbProtocol.signToken(keyPair, pkt.payload)
+                            link.writePacket(
+                                AdbUsbProtocol.A_AUTH,
+                                AdbUsbProtocol.AUTH_TYPE_SIGNATURE,
+                                0,
+                                sig
+                            )
+                        } else if (!sentPublicKey) {
+                            sentPublicKey = true
+                            onLog("ADB-USB: Sending RSA public key — tap 'Allow USB Debugging' on Compute phone!")
+                            val pubStruct = AdbUsbProtocol.encodeAndroidAdbPublicKeyStruct(
+                                keyPair.public as RSAPublicKey
+                            )
+                            val pubB64 = Base64.encodeToString(pubStruct, Base64.NO_WRAP)
+                            val pubPayload = "$pubB64 slamzy-host@android\u0000"
+                                .toByteArray(StandardCharsets.UTF_8)
+                            link.writePacket(
+                                AdbUsbProtocol.A_AUTH,
+                                AdbUsbProtocol.AUTH_TYPE_RSAPUBLICKEY,
+                                0,
+                                pubPayload
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!cnxnReceived) {
+            throw IOException("ADB-USB CNXN handshake timed out (approve 'Allow USB debugging' on Compute phone)")
+        }
+
+        onLog("ADB-USB: Opening tcp:$targetPort on Compute node...")
+        link.writePacket(
+            AdbUsbProtocol.A_OPEN,
+            localId,
+            0,
+            "tcp:$targetPort\u0000".toByteArray(StandardCharsets.UTF_8)
+        )
+
+        val openDeadline = System.currentTimeMillis() + 8_000L
+        while (System.currentTimeMillis() < openDeadline) {
+            val pkt = link.readPacket(timeoutMs = 1500) ?: continue
+            if (pkt.command == AdbUsbProtocol.A_OKAY && pkt.arg1 == localId) {
+                remoteId = pkt.arg0
+                onLog("ADB-USB: Tunnel tcp:$targetPort opened (remoteId=$remoteId)!")
+                break
+            } else if (pkt.command == AdbUsbProtocol.A_CLSE && pkt.arg1 == localId) {
+                throw IOException(
+                    "Compute node refused tcp:$targetPort — ensure Node daemon is running."
+                )
+            }
+        }
+
+        if (remoteId == 0) {
+            throw IOException("Timed out opening ADB tcp:$targetPort stream on Compute node")
+        }
+
+        writeOkaySemaphore.release()
+        val thread = Thread(::usbReadLoop, "slamzy-adb-usb-reader")
+        readerThread = thread
+        thread.start()
+    }
+
+    private fun usbReadLoop() {
+        try {
+            while (!closed.get()) {
+                val pkt = link.readPacket(timeoutMs = 500) ?: continue
+                when (pkt.command) {
+                    AdbUsbProtocol.A_WRTE -> {
+                        if (pkt.arg1 == localId && pkt.payload.isNotEmpty()) {
+                            inboundQueue.enqueueNonBlocking(pkt.payload)
+                        }
+                        link.writePacket(AdbUsbProtocol.A_OKAY, localId, pkt.arg0, ByteArray(0))
+                    }
+                    AdbUsbProtocol.A_OKAY -> {
+                        if (pkt.arg1 == localId) {
+                            writeOkaySemaphore.release()
+                        }
+                    }
+                    AdbUsbProtocol.A_CLSE -> {
+                        if (pkt.arg1 == localId) {
+                            closeSync()
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            closeSync()
+        }
+    }
+
+    override suspend fun sendFrame(frame: PortalFrame): Boolean = sendMutex.withLock {
+        if (!isConnected) return@withLock false
+        runInterruptible(Dispatchers.IO) {
+            try {
+                val data = frame.encode()
+                val chunkLimit = minOf(maxData, 16000)
+                var offset = 0
+                while (offset < data.size && isConnected) {
+                    if (!writeOkaySemaphore.tryAcquire(5, TimeUnit.SECONDS)) {
+                        closeSync()
+                        return@runInterruptible false
+                    }
+                    val len = minOf(chunkLimit, data.size - offset)
+                    val chunk = if (offset == 0 && len == data.size) {
+                        data
+                    } else {
+                        data.copyOfRange(offset, offset + len)
+                    }
+                    link.writePacket(AdbUsbProtocol.A_WRTE, localId, remoteId, chunk)
+                    offset += len
+                }
+                true
+            } catch (_: Throwable) {
+                closeSync()
+                false
+            }
+        }
+    }
+
+    override suspend fun receiveFrame(): PortalFrame? = recvMutex.withLock {
+        if (!isConnected) return@withLock null
+        runInterruptible(Dispatchers.IO) {
+            try {
+                PortalFrame.readFromStream(inboundQueue)
+            } catch (_: Throwable) {
+                closeSync()
+                null
+            }
+        }
+    }
+
+    override suspend fun close() {
+        withContext(Dispatchers.IO) { closeSync() }
+    }
+
+    private fun closeSync() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching {
+            if (remoteId != 0) {
+                link.writePacket(AdbUsbProtocol.A_CLSE, localId, remoteId, ByteArray(0))
+            }
+        }
+        writeOkaySemaphore.release(4)
+        runCatching { inboundQueue.close() }
+        runCatching { link.close() }
+        readerThread?.interrupt()
+        readerThread = null
     }
 }
 
@@ -220,11 +515,14 @@ class UsbAdbHostTransport(
         }
 
         val keyPair = loadOrCreateAdbKeyPair(ctx)
-        val channel = DirectUsbAdbChannel(
+        val usbLink = AndroidUsbAdbLink(
             connection = conn,
             usbInterface = target.usbInterface,
             inEndpoint = target.inEndpoint,
-            outEndpoint = target.outEndpoint,
+            outEndpoint = target.outEndpoint
+        )
+        val channel = DirectUsbAdbChannel(
+            link = usbLink,
             keyPair = keyPair,
             targetPort = port,
             onLog = onLog
@@ -344,165 +642,17 @@ class UsbAdbHostTransport(
         return generated
     }
 
-    private class DirectUsbAdbChannel(
+    private class AndroidUsbAdbLink(
         private val connection: UsbDeviceConnection,
         private val usbInterface: UsbInterface,
         private val inEndpoint: UsbEndpoint,
-        private val outEndpoint: UsbEndpoint,
-        private val keyPair: KeyPair,
-        private val targetPort: Int,
-        private val onLog: (String) -> Unit
-    ) : TransportChannel {
-
-        override val mode: TransportMode = TransportMode.USB_ADB
-
+        private val outEndpoint: UsbEndpoint
+    ) : AdbUsbLink {
+        private val writeLock = Any()
         private val closed = AtomicBoolean(false)
-        private val usbWriteLock = Any()
-        private val sendMutex = Mutex()
-        private val recvMutex = Mutex()
-        private val writeOkaySemaphore = Semaphore(0)
 
-        private val pipeIn = PipedInputStream(131072)
-        private val pipeOut = PipedOutputStream(pipeIn)
-
-        @Volatile
-        private var localId = 1
-
-        @Volatile
-        private var remoteId = 0
-
-        @Volatile
-        private var maxData = 16384
-
-        private var readerThread: Thread? = null
-
-        override val isConnected: Boolean
-            get() = !closed.get() && remoteId != 0
-
-        fun openTunnel() {
-            onLog("ADB-USB: Sending CNXN...")
-            sendRawPacket(
-                AdbUsbProtocol.A_CNXN,
-                AdbUsbProtocol.ADB_VERSION,
-                AdbUsbProtocol.ADB_MAXDATA,
-                "host::slamzy-host\u0000".toByteArray(StandardCharsets.UTF_8)
-            )
-
-            var cnxnReceived = false
-            var sentSignature = false
-            var sentPublicKey = false
-            val authDeadline = System.currentTimeMillis() + 30_000L
-
-            while (System.currentTimeMillis() < authDeadline) {
-                val pkt = readRawPacket(timeoutMs = 2000) ?: continue
-                when (pkt.command) {
-                    AdbUsbProtocol.A_CNXN -> {
-                        maxData = pkt.arg1.coerceIn(4096, 65536)
-                        cnxnReceived = true
-                        onLog("ADB-USB: Connected to adbd (maxData=$maxData)")
-                        break
-                    }
-                    AdbUsbProtocol.A_AUTH -> {
-                        if (pkt.arg0 == AdbUsbProtocol.AUTH_TYPE_TOKEN) {
-                            if (!sentSignature) {
-                                sentSignature = true
-                                onLog("ADB-USB: Signing auth token...")
-                                val sig = AdbUsbProtocol.signToken(keyPair, pkt.payload)
-                                sendRawPacket(
-                                    AdbUsbProtocol.A_AUTH,
-                                    AdbUsbProtocol.AUTH_TYPE_SIGNATURE,
-                                    0,
-                                    sig
-                                )
-                            } else if (!sentPublicKey) {
-                                sentPublicKey = true
-                                onLog("ADB-USB: Sending RSA public key — tap 'Allow USB Debugging' on Compute phone!")
-                                val pubStruct = AdbUsbProtocol.encodeAndroidAdbPublicKeyStruct(
-                                    keyPair.public as RSAPublicKey
-                                )
-                                val pubB64 = Base64.encodeToString(pubStruct, Base64.NO_WRAP)
-                                val pubPayload = "$pubB64 slamzy-host@android\u0000"
-                                    .toByteArray(StandardCharsets.UTF_8)
-                                sendRawPacket(
-                                    AdbUsbProtocol.A_AUTH,
-                                    AdbUsbProtocol.AUTH_TYPE_RSAPUBLICKEY,
-                                    0,
-                                    pubPayload
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!cnxnReceived) {
-                throw IOException("ADB-USB CNXN handshake timed out (approve 'Allow USB debugging' on Compute phone)")
-            }
-
-            onLog("ADB-USB: Opening tcp:$targetPort on Compute node...")
-            sendRawPacket(
-                AdbUsbProtocol.A_OPEN,
-                localId,
-                0,
-                "tcp:$targetPort\u0000".toByteArray(StandardCharsets.UTF_8)
-            )
-
-            val openDeadline = System.currentTimeMillis() + 8_000L
-            while (System.currentTimeMillis() < openDeadline) {
-                val pkt = readRawPacket(timeoutMs = 1500) ?: continue
-                if (pkt.command == AdbUsbProtocol.A_OKAY && pkt.arg1 == localId) {
-                    remoteId = pkt.arg0
-                    onLog("ADB-USB: Tunnel tcp:$targetPort opened (remoteId=$remoteId)!")
-                    break
-                } else if (pkt.command == AdbUsbProtocol.A_CLSE && pkt.arg1 == localId) {
-                    throw IOException(
-                        "Compute node refused tcp:$targetPort — start Compute session in 'USB-C ADB Tunnel' mode first."
-                    )
-                }
-            }
-
-            if (remoteId == 0) {
-                throw IOException("Timed out opening ADB tcp:$targetPort stream on Compute node")
-            }
-
-            writeOkaySemaphore.release()
-            val thread = Thread(::usbReadLoop, "slamzy-adb-usb-reader")
-            readerThread = thread
-            thread.start()
-        }
-
-        private fun usbReadLoop() {
-            try {
-                while (!closed.get()) {
-                    val pkt = readRawPacket(timeoutMs = 500) ?: continue
-                    when (pkt.command) {
-                        AdbUsbProtocol.A_WRTE -> {
-                            if (pkt.arg1 == localId && pkt.payload.isNotEmpty()) {
-                                pipeOut.write(pkt.payload)
-                                pipeOut.flush()
-                            }
-                            sendRawPacket(AdbUsbProtocol.A_OKAY, localId, pkt.arg0, ByteArray(0))
-                        }
-                        AdbUsbProtocol.A_OKAY -> {
-                            if (pkt.arg1 == localId) {
-                                writeOkaySemaphore.release()
-                            }
-                        }
-                        AdbUsbProtocol.A_CLSE -> {
-                            if (pkt.arg1 == localId) {
-                                closeSync()
-                                break
-                            }
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-                closeSync()
-            }
-        }
-
-        private fun sendRawPacket(command: Int, arg0: Int, arg1: Int, payload: ByteArray) {
-            synchronized(usbWriteLock) {
+        override fun writePacket(command: Int, arg0: Int, arg1: Int, payload: ByteArray) {
+            synchronized(writeLock) {
                 val header = AdbUsbProtocol.encodeHeader(command, arg0, arg1, payload)
                 bulkWriteExact(header)
                 if (payload.isNotEmpty()) {
@@ -514,7 +664,7 @@ class UsbAdbHostTransport(
         private fun bulkWriteExact(data: ByteArray) {
             var offset = 0
             while (offset < data.size && !closed.get()) {
-                val chunkLen = minOf(16384, data.size - offset)
+                val chunkLen = minOf(16000, data.size - offset)
                 val chunk = if (offset == 0 && chunkLen == data.size) {
                     data
                 } else {
@@ -528,7 +678,7 @@ class UsbAdbHostTransport(
             }
         }
 
-        private fun readRawPacket(timeoutMs: Int): AdbUsbProtocol.Packet? {
+        override fun readPacket(timeoutMs: Int): AdbUsbProtocol.Packet? {
             val headerBuf = ByteArray(AdbUsbProtocol.HEADER_BYTES)
             val headerRead = connection.bulkTransfer(inEndpoint, headerBuf, headerBuf.size, timeoutMs)
             if (headerRead <= 0) return null
@@ -558,65 +708,10 @@ class UsbAdbHostTransport(
             return AdbUsbProtocol.Packet(header.command, header.arg0, header.arg1, payload)
         }
 
-        override suspend fun sendFrame(frame: PortalFrame): Boolean = sendMutex.withLock {
-            if (!isConnected) return@withLock false
-            runInterruptible(Dispatchers.IO) {
-                try {
-                    val data = frame.encode()
-                    val chunkLimit = minOf(maxData, 16384)
-                    var offset = 0
-                    while (offset < data.size && isConnected) {
-                        if (!writeOkaySemaphore.tryAcquire(5, TimeUnit.SECONDS)) {
-                            closeSync()
-                            return@runInterruptible false
-                        }
-                        val len = minOf(chunkLimit, data.size - offset)
-                        val chunk = if (offset == 0 && len == data.size) {
-                            data
-                        } else {
-                            data.copyOfRange(offset, offset + len)
-                        }
-                        sendRawPacket(AdbUsbProtocol.A_WRTE, localId, remoteId, chunk)
-                        offset += len
-                    }
-                    true
-                } catch (_: Throwable) {
-                    closeSync()
-                    false
-                }
-            }
-        }
-
-        override suspend fun receiveFrame(): PortalFrame? = recvMutex.withLock {
-            if (!isConnected) return@withLock null
-            runInterruptible(Dispatchers.IO) {
-                try {
-                    PortalFrame.readFromStream(pipeIn)
-                } catch (_: Throwable) {
-                    closeSync()
-                    null
-                }
-            }
-        }
-
-        override suspend fun close() {
-            withContext(Dispatchers.IO) { closeSync() }
-        }
-
-        private fun closeSync() {
+        override fun close() {
             if (!closed.compareAndSet(false, true)) return
-            runCatching {
-                if (remoteId != 0) {
-                    sendRawPacket(AdbUsbProtocol.A_CLSE, localId, remoteId, ByteArray(0))
-                }
-            }
-            writeOkaySemaphore.release(4)
-            runCatching { pipeOut.close() }
-            runCatching { pipeIn.close() }
             runCatching { connection.releaseInterface(usbInterface) }
             runCatching { connection.close() }
-            readerThread?.interrupt()
-            readerThread = null
         }
     }
 }

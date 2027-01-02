@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build, Test, and Assemble APKs
+    name: Build, Native Cross-Compile, Test, and Assemble APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -23,12 +23,40 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Ensure Android 34 platform and build-tools
+      - name: Ensure Android 34 SDK and NDK 26.3.11579264
         run: |
           SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(ls -d "$ANDROID_HOME"/tools/bin/sdkmanager 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under ANDROID_HOME=$ANDROID_HOME"
+            exit 1
+          fi
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+
+      - name: Cross-compile arm64-v8a /dev/uinput helper (libslamzy_uinput.so)
+        run: |
+          CLANG="$ANDROID_HOME/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          if [ ! -x "$CLANG" ]; then
+            echo "ERROR: NDK clang not found at $CLANG"
+            exit 1
+          fi
+          OUT_DIR="slamzy-node/src/main/jniLibs/arm64-v8a"
+          OUT_BIN="$OUT_DIR/libslamzy_uinput.so"
+          mkdir -p "$OUT_DIR"
+          "$CLANG" -O2 -Wall -Wextra -Werror -fPIE -pie \
+            tools/uinput_helper/slamzy_uinput.c \
+            -o "$OUT_BIN"
+          chmod +x "$OUT_BIN"
+          file "$OUT_BIN"
+          readelf -h "$OUT_BIN" | tee /tmp/uinput_elf.txt
+          if ! grep -qi 'aarch64' /tmp/uinput_elf.txt; then
+            echo "ERROR: Compiled binary is not AArch64 ELF"
+            exit 1
+          fi
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -44,6 +72,18 @@ jobs:
           :slamzy-host:assembleDebug
           :slamzy-node:assembleDebug
           --no-daemon --stacktrace
+
+      - name: Verify libslamzy_uinput.so packaged in slamzy-node-debug.apk
+        run: |
+          APK_PATH="slamzy-node/build/outputs/apk/debug/slamzy-node-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Missing $APK_PATH"
+            exit 1
+          fi
+          unzip -l "$APK_PATH" | grep 'lib/arm64-v8a/libslamzy_uinput.so' || {
+            echo "ERROR: lib/arm64-v8a/libslamzy_uinput.so not packaged inside $APK_PATH"
+            exit 1
+          }
 
       - name: Upload slamzy-host debug APK
         uses: actions/upload-artifact@v4

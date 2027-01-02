@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
+import com.slamzy.portal.core.display.CodecCapabilityRange
 import com.slamzy.portal.core.display.DisplayProfile
 import com.slamzy.portal.core.display.VideoCodec
 import kotlin.math.max
@@ -20,23 +21,29 @@ class DisplayProfiler(private val context: Context) {
         val display = resolveDisplay(windowManager)
         val (rawWidth, rawHeight) = resolveScreenBounds(windowManager, display)
 
-        // Ensure landscape-canonical max dimension ordering for external display negotiation
+        // Landscape-canonical bounds for DisplayProfile reporting
         val widthPx = max(rawWidth, rawHeight).coerceAtLeast(640)
         val heightPx = min(rawWidth, rawHeight).coerceAtLeast(360)
 
         val densityDpi = context.resources.displayMetrics.densityDpi.coerceIn(120, 640)
-        val refreshRateHz = resolveMaxRefreshRateHz(display)
-        val decoderCaps = scanHardwareDecoders()
+        val maxRefreshRateHz = resolveMaxRefreshRateHz(display)
+        val decoderCapsMap = scanHardwareDecoders()
+        val supportedCodecs = decoderCapsMap.keys.ifEmpty { setOf(VideoCodec.H264) }
+
+        val bestWidth = decoderCapsMap.values.maxOfOrNull { it.maxWidth } ?: 1920
+        val bestHeight = decoderCapsMap.values.maxOfOrNull { it.maxHeight } ?: 1080
+        val bestFps = decoderCapsMap.values.maxOfOrNull { it.maxFpsAtDefault } ?: maxRefreshRateHz
 
         return DisplayProfile(
             widthPx = widthPx,
             heightPx = heightPx,
             densityDpi = densityDpi,
-            refreshRateHz = refreshRateHz,
-            supportedCodecs = decoderCaps.supportedCodecs,
-            maxDecodeWidth = decoderCaps.maxWidth,
-            maxDecodeHeight = decoderCaps.maxHeight,
-            maxDecodeFps = decoderCaps.maxFps
+            maxRefreshRateHz = maxRefreshRateHz,
+            supportedCodecs = supportedCodecs,
+            decoderCapabilities = decoderCapsMap,
+            maxDecodeWidth = bestWidth.coerceAtLeast(1280),
+            maxDecodeHeight = bestHeight.coerceAtLeast(720),
+            maxDecodeFps = bestFps.coerceAtLeast(30)
         )
     }
 
@@ -72,86 +79,151 @@ class DisplayProfiler(private val context: Context) {
 
     private fun resolveMaxRefreshRateHz(display: Display?): Int {
         if (display == null) return 60
-        val modes = display.supportedModes
-        val maxRate = modes?.maxOfOrNull { it.refreshRate } ?: display.refreshRate
-        return maxRate.roundToInt().coerceIn(30, 240)
+        val modes = display.supportedModes?.map { it.refreshRate }.orEmpty()
+        return computeMaxRefreshRateHz(modes, display.refreshRate)
     }
 
-    private data class DecoderCapabilities(
-        val supportedCodecs: Set<VideoCodec>,
-        val maxWidth: Int,
-        val maxHeight: Int,
-        val maxFps: Int
-    )
-
-    private fun scanHardwareDecoders(): DecoderCapabilities {
-        val supported = linkedSetOf<VideoCodec>()
-        var bestWidth = 1920
-        var bestHeight = 1080
-        var bestFps = 60
-        var foundHardware = false
-
+    private fun scanHardwareDecoders(): Map<VideoCodec, CodecCapabilityRange> {
         val codecInfos = try {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         } catch (_: Throwable) {
             emptyArray<MediaCodecInfo>()
         }
 
+        val result = LinkedHashMap<VideoCodec, CodecCapabilityRange>()
         for (codec in VideoCodec.values()) {
-            var codecSupported = false
-            for (info in codecInfos) {
-                if (info.isEncoder) continue
-                if (!info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }) continue
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !info.isHardwareAccelerated && foundHardware) {
-                    continue
-                }
-
-                val caps = try {
-                    info.getCapabilitiesForType(codec.mimeType)
-                } catch (_: Throwable) {
-                    null
-                } ?: continue
-
-                val videoCaps = caps.videoCapabilities ?: continue
-                codecSupported = true
-                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isHardwareAccelerated else true
-                if (isHw) {
-                    foundHardware = true
-                }
-
-                val wUpper = videoCaps.supportedWidths.upper
-                val hUpper = videoCaps.supportedHeights.upper
-                val fpsUpper = try {
-                    videoCaps.getSupportedFrameRatesFor(
-                        min(1920, wUpper),
-                        min(1080, hUpper)
-                    ).upper.roundToInt()
-                } catch (_: Throwable) {
-                    videoCaps.supportedFrameRates.upper
-                }
-
-                if (wUpper >= bestWidth && hUpper >= bestHeight) {
-                    bestWidth = wUpper
-                    bestHeight = hUpper
-                }
-                if (fpsUpper > bestFps) {
-                    bestFps = fpsUpper
-                }
+            val matching = codecInfos.filter { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }
             }
-            if (codecSupported) {
-                supported.add(codec)
+            if (matching.isEmpty()) continue
+
+            val hardwareInfos = matching.filter { isHardwareDecoder(it) }
+            val candidates = hardwareInfos.ifEmpty { matching }
+
+            var bestRange: CodecCapabilityRange? = null
+            for (info in candidates) {
+                val range = extractCapabilityRange(info, codec.mimeType) ?: continue
+                bestRange = mergeCodecCapabilityRanges(bestRange, range)
+            }
+            if (bestRange != null) {
+                result[codec] = bestRange
             }
         }
 
-        if (supported.isEmpty()) {
-            supported.add(VideoCodec.H264)
+        if (result.isEmpty()) {
+            result[VideoCodec.H264] = CodecCapabilityRange(
+                maxWidth = 1920,
+                maxHeight = 1080,
+                widthAlignment = 16,
+                heightAlignment = 16,
+                maxFpsAtDefault = 60,
+                fpsLimitsByHeight = mapOf(720 to 60, 1080 to 60)
+            )
+        }
+        return result
+    }
+
+    private fun extractCapabilityRange(
+        info: MediaCodecInfo,
+        mimeType: String
+    ): CodecCapabilityRange? {
+        val caps = try {
+            info.getCapabilitiesForType(mimeType)
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+        val videoCaps = caps.videoCapabilities ?: return null
+
+        val maxWidth = videoCaps.supportedWidths.upper.coerceAtLeast(640)
+        val maxHeight = videoCaps.supportedHeights.upper.coerceAtLeast(360)
+        val widthAlignment = videoCaps.widthAlignment.coerceAtLeast(2)
+        val heightAlignment = videoCaps.heightAlignment.coerceAtLeast(2)
+        val globalMaxFps = videoCaps.supportedFrameRates.upper.coerceAtLeast(30)
+
+        val fpsByHeight = LinkedHashMap<Int, Int>()
+        for ((probeW, probeH) in PROBE_RESOLUTIONS) {
+            val w = alignUpOrClamp(probeW, widthAlignment, maxWidth)
+            val h = alignUpOrClamp(probeH, heightAlignment, maxHeight)
+            val supported = runCatching { videoCaps.isSizeSupported(w, h) }.getOrDefault(false)
+            if (supported) {
+                val fps = runCatching {
+                    videoCaps.getSupportedFrameRatesFor(w, h).upper.roundToInt()
+                }.getOrElse { globalMaxFps }.coerceAtLeast(30)
+                fpsByHeight[probeH] = max(fpsByHeight[probeH] ?: 0, fps)
+            }
         }
 
-        return DecoderCapabilities(
-            supportedCodecs = supported,
-            maxWidth = bestWidth.coerceAtLeast(1280),
-            maxHeight = bestHeight.coerceAtLeast(720),
-            maxFps = bestFps.coerceIn(60, 240)
+        val defaultFps = fpsByHeight[1080]
+            ?: fpsByHeight[720]
+            ?: fpsByHeight.values.maxOrNull()
+            ?: globalMaxFps
+
+        return CodecCapabilityRange(
+            maxWidth = maxWidth,
+            maxHeight = maxHeight,
+            widthAlignment = widthAlignment,
+            heightAlignment = heightAlignment,
+            maxFpsAtDefault = defaultFps.coerceAtLeast(30),
+            fpsLimitsByHeight = fpsByHeight
         )
+    }
+
+    companion object {
+        private val PROBE_RESOLUTIONS = listOf(
+            854 to 480,
+            1280 to 720,
+            1920 to 1080,
+            2560 to 1440,
+            3840 to 2160
+        )
+
+        /**
+         * Probed maximum refresh rate across supported Display.Mode values.
+         * Never clamps to 60 Hz or 120 Hz so 144 Hz, 165 Hz, 240 Hz+ panels are preserved.
+         */
+        fun computeMaxRefreshRateHz(supportedModeRates: List<Float>, fallbackRate: Float = 60f): Int {
+            val maxRate = (supportedModeRates + fallbackRate)
+                .filter { it.isFinite() && it > 1f }
+                .maxOrNull() ?: 60f
+            return maxRate.roundToInt().coerceAtLeast(30)
+        }
+
+        fun isHardwareDecoder(info: MediaCodecInfo): Boolean {
+            val name = info.name.lowercase()
+            if (name.startsWith("c2.android.") || name.startsWith("omx.google.")) {
+                return false
+            }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isHardwareAccelerated
+            } else {
+                name.startsWith("c2.") || name.startsWith("omx.")
+            }
+        }
+
+        fun mergeCodecCapabilityRanges(
+            existing: CodecCapabilityRange?,
+            incoming: CodecCapabilityRange
+        ): CodecCapabilityRange {
+            if (existing == null) return incoming
+            val mergedFpsMap = LinkedHashMap<Int, Int>(existing.fpsLimitsByHeight)
+            for ((height, fps) in incoming.fpsLimitsByHeight) {
+                mergedFpsMap[height] = max(mergedFpsMap[height] ?: 0, fps)
+            }
+            return CodecCapabilityRange(
+                maxWidth = max(existing.maxWidth, incoming.maxWidth),
+                maxHeight = max(existing.maxHeight, incoming.maxHeight),
+                widthAlignment = min(existing.widthAlignment, incoming.widthAlignment).coerceAtLeast(2),
+                heightAlignment = min(existing.heightAlignment, incoming.heightAlignment).coerceAtLeast(2),
+                maxFpsAtDefault = max(existing.maxFpsAtDefault, incoming.maxFpsAtDefault),
+                fpsLimitsByHeight = mergedFpsMap
+            )
+        }
+
+        private fun alignUpOrClamp(value: Int, alignment: Int, maxBound: Int): Int {
+            val step = alignment.coerceAtLeast(2)
+            val aligned = ((value + step - 1) / step) * step
+            return aligned.coerceAtMost((maxBound / step) * step).coerceAtLeast(step)
+        }
     }
 }

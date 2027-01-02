@@ -3,7 +3,8 @@ package com.slamzy.portal.node.transport
 import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.DisplayNegotiator
 import com.slamzy.portal.core.display.DisplayProfile
-import com.slamzy.portal.core.display.StreamQualityPreset
+import com.slamzy.portal.core.display.NodeDisplayCapabilities
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.input.GamepadInputPacket
 import com.slamzy.portal.core.input.InputProtocol
@@ -15,6 +16,8 @@ import com.slamzy.portal.core.protocol.ControlPayloadCodec
 import com.slamzy.portal.core.protocol.DisplayConfigAckPayload
 import com.slamzy.portal.core.protocol.ErrorNoticePayload
 import com.slamzy.portal.core.protocol.HeartbeatPayload
+import com.slamzy.portal.core.protocol.NodeActionPayload
+import com.slamzy.portal.core.protocol.NodeCapabilitiesPayload
 import com.slamzy.portal.core.protocol.PortalChannel
 import com.slamzy.portal.core.protocol.PortalFrame
 import com.slamzy.portal.core.protocol.PortalOpcode
@@ -25,7 +28,6 @@ import com.slamzy.portal.core.session.ConnectionState
 import com.slamzy.portal.core.session.HeartbeatConfig
 import com.slamzy.portal.core.session.HeartbeatReconnectStateMachine
 import com.slamzy.portal.core.session.TelemetrySnapshot
-import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportChannel
 import com.slamzy.portal.core.transport.TransportMode
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -46,7 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 interface NodeTransportServer {
-    val mode: TransportMode
+    val name: String
     fun start(onClientConnected: (TransportChannel) -> Unit, onError: (Throwable) -> Unit)
     fun stop()
 }
@@ -91,7 +94,7 @@ class StreamTransportChannel(
 
     companion object {
         // Android Linux f_accessory BULK_BUFFER_SIZE is 16384 bytes per write()
-        private const val MAX_AOA_WRITE_BYTES = 16000
+        const val MAX_AOA_WRITE_BYTES = 16000
     }
 
     override suspend fun receiveFrame(): PortalFrame? {
@@ -116,12 +119,14 @@ data class EncoderStatsSample(
 )
 
 class NodeSessionCoordinator(
-    private val server: NodeTransportServer,
+    private val servers: List<NodeTransportServer>,
     private val sessionAuth: SessionAuth,
     private val deviceId: String,
-    private val allowNodeScaling: Boolean,
-    private val onNegotiatedStreamStart: (DisplayNegotiationResult, Boolean) -> Unit,
+    private val nodeCapabilitiesProvider: () -> NodeDisplayCapabilities,
+    private val onNegotiatedStreamStart: (DisplayNegotiationResult, StreamSettings) -> DisplayNegotiationResult,
+    private val onNegotiatedStreamUpdate: (DisplayNegotiationResult, StreamSettings) -> DisplayNegotiationResult,
     private val onNegotiatedStreamStop: (String) -> Unit,
+    private val onNodeAction: (NodeActionPayload) -> Unit = {},
     private val onTouchInput: (TouchInputPacket) -> Unit,
     private val onKeyInput: (KeyInputPacket) -> Unit,
     private val onGamepadInput: (GamepadInputPacket) -> Unit,
@@ -140,6 +145,7 @@ class NodeSessionCoordinator(
     private val currentSessionGen = AtomicLong(0L)
     private val queuedMediaFrames = AtomicLong(0L)
     private val droppedMediaFrames = AtomicLong(0L)
+    private val promotionLock = Any()
 
     private val mediaOutbox = Channel<PortalFrame>(
         capacity = 128,
@@ -158,6 +164,9 @@ class NodeSessionCoordinator(
     private var activeSessionAuthenticated = false
 
     @Volatile
+    private var activeStreaming = false
+
+    @Volatile
     private var activeAudioEnabled = false
 
     @Volatile
@@ -165,6 +174,9 @@ class NodeSessionCoordinator(
 
     @Volatile
     private var lastHostProfile: DisplayProfile? = null
+
+    @Volatile
+    private var lastStreamSettings: StreamSettings = StreamSettings()
 
     @Volatile
     private var currentSessionJob: Job? = null
@@ -185,16 +197,18 @@ class NodeSessionCoordinator(
                 }
             }
         }
-        server.start(
-            onClientConnected = { channel ->
-                handleNewClient(channel)
-            },
-            onError = { err ->
-                if (running.get()) {
-                    onStatusMessage("Transport error (${server.mode.displayLabel}): ${err.message}")
+        for (server in servers) {
+            server.start(
+                onClientConnected = { channel ->
+                    handleNewClient(channel)
+                },
+                onError = { err ->
+                    if (running.get()) {
+                        onStatusMessage("Transport error (${server.name}): ${err.message}")
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     fun sendMediaFrame(frame: PortalFrame) {
@@ -204,9 +218,32 @@ class NodeSessionCoordinator(
         mediaOutbox.trySend(frame)
     }
 
+    fun notifyNodeDisplayChanged() {
+        val channel = activeChannel ?: return
+        if (!running.get() || !activeSessionAuthenticated || !activeStreaming || !channel.isConnected) {
+            return
+        }
+        scope.launch {
+            val hostProfile = lastHostProfile ?: return@launch
+            val settings = lastStreamSettings
+            val nodeCaps = nodeCapabilitiesProvider()
+            val targetNeg = DisplayNegotiator.negotiate(hostProfile, nodeCaps, settings)
+            val actualNeg = onNegotiatedStreamUpdate(targetNeg, settings)
+            currentNegotiation = actualNeg
+            activeAudioEnabled = actualNeg.audioEnabled
+            channel.sendFrame(
+                nextControlFrame(
+                    PortalOpcode.DISPLAY_CONFIG_ACK,
+                    ControlPayloadCodec.encodeDisplayConfigAck(DisplayConfigAckPayload(actualNeg))
+                )
+            )
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         activeSessionAuthenticated = false
+        activeStreaming = false
         reconnectGraceJob?.cancel()
         reconnectGraceJob = null
         currentSessionJob?.cancel()
@@ -219,34 +256,20 @@ class NodeSessionCoordinator(
         if (ch != null) {
             scope.launch { runCatching { ch.close() } }
         }
-        runCatching { server.stop() }
+        for (server in servers) {
+            runCatching { server.stop() }
+        }
         scope.cancel()
     }
 
     private fun handleNewClient(channel: TransportChannel) {
-        val myGen = currentSessionGen.incrementAndGet()
-        reconnectGraceJob?.cancel()
-        reconnectGraceJob = null
-        currentSessionJob?.cancel()
-
-        val prev = activeChannel
-        if (prev != null && prev !== channel) {
-            scope.launch { runCatching { prev.close() } }
+        if (!running.get()) {
+            scope.launch { runCatching { channel.close() } }
+            return
         }
 
-        // Discard stale buffered media frames from any prior session
-        while (mediaOutbox.tryReceive().isSuccess) {
-            // drain
-        }
-
-        activeChannel = channel
-        activeSessionAuthenticated = false
-        activeAudioEnabled = false
-        currentNegotiation = null
-        queuedMediaFrames.set(0L)
-        droppedMediaFrames.set(0L)
-
-        currentSessionJob = scope.launch {
+        val channelMode = channel.mode
+        scope.launch {
             val stateMachine = HeartbeatReconnectStateMachine(heartbeatConfig)
             stateMachine.transitionTo(ConnectionState.AUTHENTICATING)
             var explicitStreamStop = false
@@ -254,28 +277,26 @@ class NodeSessionCoordinator(
             var watchdog: Job? = null
             var telemetryJob: Job? = null
             var challengeResendJob: Job? = null
+            var myGen = -1L
 
             try {
-                val challenge: AuthChallengePayload = sessionAuth.createChallenge(deviceId, server.mode)
+                // Authenticate this channel BEFORE preempting any active authenticated stream,
+                // so stray TCP discovery probes or failed HMACs never disturb a live session.
+                val challenge: AuthChallengePayload = sessionAuth.createChallenge(deviceId, channelMode)
                 val challengePayload = ControlPayloadCodec.encodeAuthChallenge(challenge)
-                onStatusMessage("Sending AUTH_CHALLENGE on ${server.mode.displayLabel}...")
-                val challengeFrame = nextControlFrame(
-                    PortalOpcode.AUTH_CHALLENGE,
-                    challengePayload
-                )
-                if (!channel.sendFrame(challengeFrame)) {
-                    onStatusMessage("Failed to write initial AUTH_CHALLENGE on ${server.mode.displayLabel}")
+                onStatusMessage("Sending AUTH_CHALLENGE on ${channelMode.displayLabel}...")
+                if (!channel.sendFrame(nextControlFrame(PortalOpcode.AUTH_CHALLENGE, challengePayload))) {
+                    onStatusMessage("Failed to write initial AUTH_CHALLENGE on ${channelMode.displayLabel}")
                     return@launch
                 }
 
-                // On USB AOA, Host may still be approving the USB permission dialog when Node opens
-                // the accessory fd; periodically re-emit the same AUTH_CHALLENGE until authenticated.
-                if (server.mode == TransportMode.USB_AOA) {
+                var authenticatedThisChannel = false
+                if (channelMode == TransportMode.USB_AOA) {
                     challengeResendJob = launch {
                         var attempts = 1
-                        while (isActive && channel.isConnected && !activeSessionAuthenticated && attempts < 15) {
+                        while (isActive && channel.isConnected && !authenticatedThisChannel && attempts < 15) {
                             delay(1200L)
-                            if (activeSessionAuthenticated || !channel.isConnected) break
+                            if (authenticatedThisChannel || !channel.isConnected) break
                             attempts++
                             val ok = channel.sendFrame(
                                 nextControlFrame(PortalOpcode.AUTH_CHALLENGE, challengePayload)
@@ -284,6 +305,112 @@ class NodeSessionCoordinator(
                         }
                     }
                 }
+
+                var authResponseDeviceName = "Host"
+                while (isActive && channel.isConnected && !authenticatedThisChannel) {
+                    val frame = channel.receiveFrame() ?: return@launch
+                    if (frame.opcode != PortalOpcode.AUTH_RESPONSE) {
+                        channel.sendFrame(
+                            nextControlFrame(
+                                PortalOpcode.ERROR_NOTICE,
+                                ControlPayloadCodec.encodeErrorNotice(
+                                    ErrorNoticePayload("UNAUTHENTICATED", "Authenticate before sending ${frame.opcode}")
+                                )
+                            )
+                        )
+                        return@launch
+                    }
+
+                    val response = runCatching {
+                        ControlPayloadCodec.decodeAuthResponse(frame.payload)
+                    }.getOrNull()
+                    val valid = response != null && sessionAuth.verifyResponse(challenge, response)
+                    if (!valid) {
+                        channel.sendFrame(
+                            nextControlFrame(
+                                PortalOpcode.AUTH_RESULT,
+                                ControlPayloadCodec.encodeAuthResult(
+                                    AuthResultPayload(
+                                        accepted = false,
+                                        sessionId = "",
+                                        reason = "Invalid HMAC response"
+                                    )
+                                )
+                            )
+                        )
+                        onStatusMessage("Rejected unauthenticated client on ${channelMode.displayLabel}")
+                        return@launch
+                    }
+                    authResponseDeviceName = response?.deviceName ?: "Host"
+                    authenticatedThisChannel = true
+                }
+
+                if (!authenticatedThisChannel || !running.get()) {
+                    return@launch
+                }
+                challengeResendJob?.cancelAndJoin()
+                challengeResendJob = null
+
+                // Promote this authenticated channel as the single active session, preempting any prior session cleanly.
+                val currentJob = coroutineContext[Job]
+                synchronized(promotionLock) {
+                    reconnectGraceJob?.cancel()
+                    reconnectGraceJob = null
+
+                    val prevJob = currentSessionJob
+                    val prevChannel = activeChannel
+                    val wasPrevStreaming = activeStreaming
+
+                    if (prevJob != null && prevJob !== currentJob) {
+                        prevJob.cancel()
+                    }
+                    if (prevChannel != null && prevChannel !== channel) {
+                        scope.launch { runCatching { prevChannel.close() } }
+                    }
+                    if (wasPrevStreaming) {
+                        activeStreaming = false
+                        onReleaseAllInputs()
+                        onNegotiatedStreamStop("Preempted by new session on ${channelMode.displayLabel}")
+                    }
+
+                    while (mediaOutbox.tryReceive().isSuccess) {
+                        // Drain stale media frames from prior session
+                    }
+
+                    myGen = currentSessionGen.incrementAndGet()
+                    currentSessionJob = currentJob
+                    activeChannel = channel
+                    activeSessionAuthenticated = true
+                    activeAudioEnabled = false
+                    currentNegotiation = null
+                    queuedMediaFrames.set(0L)
+                    droppedMediaFrames.set(0L)
+                }
+
+                val sessionId = UUID.randomUUID().toString()
+                channel.sendFrame(
+                    nextControlFrame(
+                        PortalOpcode.AUTH_RESULT,
+                        ControlPayloadCodec.encodeAuthResult(
+                            AuthResultPayload(
+                                accepted = true,
+                                sessionId = sessionId,
+                                reason = "Authenticated (${channelMode.displayLabel})"
+                            )
+                        )
+                    )
+                )
+                stateMachine.transitionTo(ConnectionState.NEGOTIATING)
+                onStatusMessage("Authenticated Host ($authResponseDeviceName) via ${channelMode.displayLabel}")
+
+                // Immediately emit NODE_CAPABILITIES after AUTH_RESULT(accepted=true)
+                val initialCaps = nodeCapabilitiesProvider()
+                channel.sendFrame(
+                    nextControlFrame(
+                        PortalOpcode.NODE_CAPABILITIES,
+                        ControlPayloadCodec.encodeNodeCapabilities(NodeCapabilitiesPayload(initialCaps))
+                    )
+                )
 
                 var lastInboundMs = System.currentTimeMillis()
                 watchdog = launch {
@@ -356,7 +483,7 @@ class NodeSessionCoordinator(
                         val snapshot = TelemetrySnapshot(
                             fps = deltaFrames / elapsedSec,
                             bitrateMbps = (deltaBytes * 8f) / (elapsedSec * 1_000_000f),
-                            transportMode = server.mode,
+                            transportMode = channelMode,
                             estimatedLatencyMs = stateMachine.estimatedRttMs,
                             widthPx = neg?.streamWidth ?: 0,
                             heightPx = neg?.streamHeight ?: 0,
@@ -374,59 +501,20 @@ class NodeSessionCoordinator(
                     }
                 }
 
-                while (isActive && channel.isConnected) {
+                while (isActive && channel.isConnected && currentSessionGen.get() == myGen) {
                     val frame = channel.receiveFrame() ?: break
                     lastInboundMs = System.currentTimeMillis()
-
-                    if (!activeSessionAuthenticated) {
-                        if (frame.opcode != PortalOpcode.AUTH_RESPONSE) {
-                            channel.sendFrame(
-                                nextControlFrame(
-                                    PortalOpcode.ERROR_NOTICE,
-                                    ControlPayloadCodec.encodeErrorNotice(
-                                        ErrorNoticePayload("UNAUTHENTICATED", "Authenticate before sending ${frame.opcode}")
-                                    )
-                                )
-                            )
-                            break
-                        }
-
-                        val response = runCatching {
-                            ControlPayloadCodec.decodeAuthResponse(frame.payload)
-                        }.getOrNull()
-                        val valid = response != null && sessionAuth.verifyResponse(challenge, response)
-                        val sessionId = if (valid) UUID.randomUUID().toString() else ""
-                        val resultPayload = AuthResultPayload(
-                            accepted = valid,
-                            sessionId = sessionId,
-                            reason = if (valid) "Authenticated (${server.mode.displayLabel})" else "Invalid HMAC response"
-                        )
-                        channel.sendFrame(
-                            nextControlFrame(
-                                PortalOpcode.AUTH_RESULT,
-                                ControlPayloadCodec.encodeAuthResult(resultPayload)
-                            )
-                        )
-                        if (!valid) {
-                            onStatusMessage("Rejected unauthenticated client on ${server.mode.displayLabel}")
-                            break
-                        }
-                        activeSessionAuthenticated = true
-                        challengeResendJob?.cancel()
-                        stateMachine.transitionTo(ConnectionState.NEGOTIATING)
-                        onStatusMessage("Authenticated Host (${response?.deviceName ?: "Host"}) via ${server.mode.displayLabel}")
-                        continue
-                    }
 
                     when (frame.opcode) {
                         PortalOpcode.DISPLAY_PROFILE -> {
                             val profilePayload = ControlPayloadCodec.decodeDisplayProfile(frame.payload)
                             lastHostProfile = profilePayload.profile
+                            lastStreamSettings = profilePayload.settings
+                            val nodeCaps = nodeCapabilitiesProvider()
                             val negotiation = DisplayNegotiator.negotiate(
                                 hostProfile = profilePayload.profile,
-                                requestedPreset = StreamQualityPreset.FHD_60,
-                                preferH265 = profilePayload.profile.supportedCodecs.contains(VideoCodec.H265),
-                                allowNodeDisplayScaling = allowNodeScaling
+                                nodeCaps = nodeCaps,
+                                settings = profilePayload.settings
                             )
                             currentNegotiation = negotiation
                             channel.sendFrame(
@@ -438,52 +526,81 @@ class NodeSessionCoordinator(
                         }
                         PortalOpcode.STREAM_START -> {
                             val start = ControlPayloadCodec.decodeStreamStart(frame.payload)
-                            val preset = deriveQualityPreset(start.maxWidth, start.maxHeight, start.targetFps)
+                            lastStreamSettings = start.settings
+                            val nodeCaps = nodeCapabilitiesProvider()
                             val hostProfile = lastHostProfile ?: DisplayProfile(
-                                widthPx = start.maxWidth.coerceAtLeast(320),
-                                heightPx = start.maxHeight.coerceAtLeast(320),
-                                densityDpi = 400,
-                                refreshRateHz = start.targetFps.coerceAtLeast(30),
-                                supportedCodecs = setOf(start.codec, VideoCodec.H264),
-                                maxDecodeWidth = start.maxWidth.coerceAtLeast(320),
-                                maxDecodeHeight = start.maxHeight.coerceAtLeast(320),
-                                maxDecodeFps = start.targetFps.coerceAtLeast(30)
+                                widthPx = nodeCaps.nativeWidthPx,
+                                heightPx = nodeCaps.nativeHeightPx,
+                                densityDpi = nodeCaps.densityDpi,
+                                maxRefreshRateHz = if (start.settings.fpsLimit > 0) start.settings.fpsLimit else 60,
+                                supportedCodecs = nodeCaps.supportedCodecs.ifEmpty { setOf(VideoCodec.H264) },
+                                maxDecodeWidth = 1920,
+                                maxDecodeHeight = 1080,
+                                maxDecodeFps = if (start.settings.fpsLimit > 0) start.settings.fpsLimit else 60
                             )
-                            val effectiveAllowScaling = allowNodeScaling && start.allowNodeScaling
-                            val base = DisplayNegotiator.negotiate(
+                            val targetNeg = DisplayNegotiator.negotiate(
                                 hostProfile = hostProfile,
-                                requestedPreset = preset,
-                                preferH265 = start.codec == VideoCodec.H265,
-                                allowNodeDisplayScaling = effectiveAllowScaling
+                                nodeCaps = nodeCaps,
+                                settings = start.settings
                             )
-                            val clampedW = minOf(base.streamWidth, alignEven(start.maxWidth.coerceAtLeast(320)))
-                            val clampedH = minOf(base.streamHeight, alignEven(start.maxHeight.coerceAtLeast(320)))
-                            val clampedFps = minOf(base.targetFps, start.targetFps.coerceAtLeast(30)).coerceAtLeast(30)
-                            val activeNeg = base.copy(
-                                streamWidth = clampedW,
-                                streamHeight = clampedH,
-                                targetFps = clampedFps,
-                                bitrateBps = start.targetBitrateBps.coerceAtLeast(1_000_000),
-                                codec = start.codec,
-                                applyNodeScaling = effectiveAllowScaling,
-                                nodeTargetWidth = if (effectiveAllowScaling) clampedW else null,
-                                nodeTargetHeight = if (effectiveAllowScaling) clampedH else null
-                            )
-                            currentNegotiation = activeNeg
-                            activeAudioEnabled = start.audioEnabled
-                            wasStreaming = true
                             queuedMediaFrames.set(0L)
                             droppedMediaFrames.set(0L)
+                            val actualNeg = onNegotiatedStreamStart(targetNeg, start.settings)
+                            currentNegotiation = actualNeg
+                            activeAudioEnabled = actualNeg.audioEnabled
+                            activeStreaming = true
+                            wasStreaming = true
                             stateMachine.transitionTo(ConnectionState.STREAMING)
-                            onNegotiatedStreamStart(activeNeg, start.audioEnabled)
+                            if (actualNeg != targetNeg) {
+                                channel.sendFrame(
+                                    nextControlFrame(
+                                        PortalOpcode.DISPLAY_CONFIG_ACK,
+                                        ControlPayloadCodec.encodeDisplayConfigAck(DisplayConfigAckPayload(actualNeg))
+                                    )
+                                )
+                            }
+                        }
+                        PortalOpcode.STREAM_CONFIG_UPDATE -> {
+                            val update = ControlPayloadCodec.decodeStreamConfigUpdate(frame.payload)
+                            lastStreamSettings = update.settings
+                            val nodeCaps = nodeCapabilitiesProvider()
+                            val hostProfile = lastHostProfile ?: DisplayProfile(
+                                widthPx = nodeCaps.nativeWidthPx,
+                                heightPx = nodeCaps.nativeHeightPx,
+                                densityDpi = nodeCaps.densityDpi,
+                                maxRefreshRateHz = if (update.settings.fpsLimit > 0) update.settings.fpsLimit else 60,
+                                supportedCodecs = nodeCaps.supportedCodecs.ifEmpty { setOf(VideoCodec.H264) },
+                                maxDecodeWidth = 1920,
+                                maxDecodeHeight = 1080,
+                                maxDecodeFps = if (update.settings.fpsLimit > 0) update.settings.fpsLimit else 60
+                            )
+                            val targetNeg = DisplayNegotiator.negotiate(
+                                hostProfile = hostProfile,
+                                nodeCaps = nodeCaps,
+                                settings = update.settings
+                            )
+                            val actualNeg = onNegotiatedStreamUpdate(targetNeg, update.settings)
+                            currentNegotiation = actualNeg
+                            activeAudioEnabled = actualNeg.audioEnabled
+                            channel.sendFrame(
+                                nextControlFrame(
+                                    PortalOpcode.DISPLAY_CONFIG_ACK,
+                                    ControlPayloadCodec.encodeDisplayConfigAck(DisplayConfigAckPayload(actualNeg))
+                                )
+                            )
                         }
                         PortalOpcode.STREAM_STOP -> {
                             val stopPayload = ControlPayloadCodec.decodeStreamStop(frame.payload)
                             explicitStreamStop = true
+                            activeStreaming = false
                             stateMachine.transitionTo(ConnectionState.DISCONNECTED)
                             onReleaseAllInputs()
                             onNegotiatedStreamStop(stopPayload.reason)
                             break
+                        }
+                        PortalOpcode.NODE_ACTION -> {
+                            val actionPayload = ControlPayloadCodec.decodeNodeAction(frame.payload)
+                            onNodeAction(actionPayload)
                         }
                         PortalOpcode.INPUT_TOUCH_EVENT -> {
                             onTouchInput(InputProtocol.decodeTouch(frame.payload))
@@ -520,49 +637,36 @@ class NodeSessionCoordinator(
                     }
                 }
             } catch (t: Throwable) {
-                onStatusMessage("Session read loop error: ${t.message}")
+                onStatusMessage("Session read loop error (${channelMode.displayLabel}): ${t.message}")
             } finally {
                 challengeResendJob?.cancel()
                 watchdog?.cancel()
                 telemetryJob?.cancel()
                 runCatching { channel.close() }
-                if (currentSessionGen.get() == myGen) {
+                if (myGen >= 0L && currentSessionGen.get() == myGen) {
                     activeSessionAuthenticated = false
+                    activeStreaming = false
                     if (activeChannel === channel) {
                         activeChannel = null
                     }
                     onReleaseAllInputs()
                     if (running.get() && !explicitStreamStop) {
                         if (wasStreaming || stateMachine.state == ConnectionState.RECONNECTING) {
-                            onReconnecting("Host connection interrupted on ${server.mode.displayLabel}; waiting for reconnect...")
+                            onReconnecting("Host connection interrupted on ${channelMode.displayLabel}; waiting for reconnect...")
                             val graceMs = heartbeatConfig.timeoutMs * heartbeatConfig.maxReconnectAttempts.coerceAtLeast(1)
                             reconnectGraceJob = scope.launch {
                                 delay(graceMs)
                                 if (running.get() && currentSessionGen.get() == myGen && !activeSessionAuthenticated) {
-                                    onDisconnectOrTimeout("Reconnect timed out on ${server.mode.displayLabel}")
+                                    onDisconnectOrTimeout("Reconnect timed out on ${channelMode.displayLabel}")
                                 }
                             }
                         } else {
-                            onStatusMessage("Client disconnected before streaming on ${server.mode.displayLabel}")
+                            onStatusMessage("Client disconnected before streaming on ${channelMode.displayLabel}")
                         }
                     }
                 }
             }
         }
-    }
-
-    private fun deriveQualityPreset(maxWidth: Int, maxHeight: Int, targetFps: Int): StreamQualityPreset {
-        return when {
-            maxWidth <= 1280 && maxHeight <= 720 -> StreamQualityPreset.HD_60
-            targetFps >= 120 -> StreamQualityPreset.FHD_120
-            targetFps >= 90 -> StreamQualityPreset.FHD_90
-            else -> StreamQualityPreset.FHD_60
-        }
-    }
-
-    private fun alignEven(value: Int): Int {
-        val even = value and 1.inv()
-        return if (even >= 2) even else 2
     }
 
     private fun nextControlFrame(opcode: PortalOpcode, payload: ByteArray): PortalFrame {

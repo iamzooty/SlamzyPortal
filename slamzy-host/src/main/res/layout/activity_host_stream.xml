@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/streamRootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000"
     android:keepScreenOn="true">
 
-    <SurfaceView
+    <com.slamzy.portal.host.display.AspectRatioSurfaceView
         android:id="@+id/streamSurfaceView"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
@@ -17,37 +18,107 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <LinearLayout
+    <!-- Draggable & collapsible Material 3 in-stream HUD pill -->
+    <com.google.android.material.card.MaterialCardView
         android:id="@+id/inWindowHudContainer"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_margin="10dp"
-        android:background="#B30F172A"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:padding="8dp">
+        android:layout_margin="12dp"
+        app:cardBackgroundColor="@color/slamzy_hud_bg"
+        app:cardCornerRadius="20dp"
+        app:cardElevation="6dp"
+        app:strokeColor="@color/slamzy_outline"
+        app:strokeWidth="1dp">
 
-        <TextView
-            android:id="@+id/tvInWindowTelemetry"
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/hud_waiting"
-            android:textColor="#F8FAFC"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/btnStreamDisconnect"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:backgroundTint="#EF4444"
-            android:minHeight="32dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:text="@string/hud_disconnect"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-    </LinearLayout>
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp">
+
+            <TextView
+                android:id="@+id/tvHudDragToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/hud_collapse_desc"
+                android:paddingStart="2dp"
+                android:paddingEnd="6dp"
+                android:text="☰"
+                android:textColor="@color/slamzy_secondary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvHudWifiBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:background="@color/slamzy_warning_bg"
+                android:paddingStart="6dp"
+                android:paddingTop="2dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="2dp"
+                android:text="@string/hud_wifi_badge"
+                android:textColor="@color/slamzy_warning_border"
+                android:textSize="10sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tvInWindowTelemetry"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:text="@string/hud_waiting"
+                android:textColor="@color/slamzy_on_surface"
+                android:textSize="11sp" />
+
+            <LinearLayout
+                android:id="@+id/hudActionsGroup"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnHudSettings"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="8dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="@string/hud_settings"
+                    android:textColor="@color/slamzy_on_surface"
+                    android:textSize="11sp"
+                    app:backgroundTint="@color/slamzy_surface_variant"
+                    app:cornerRadius="14dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnStreamDisconnect"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="@string/hud_disconnect"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    app:backgroundTint="@color/slamzy_error"
+                    app:cornerRadius="14dp" />
+            </LinearLayout>
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
 
 </FrameLayout>

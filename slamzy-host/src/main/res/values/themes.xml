@@ -1,12 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.SlamzyPortal" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="android:statusBarColor">#0F172A</item>
-        <item name="android:navigationBarColor">#0F172A</item>
-        <item name="android:windowBackground">#0B1220</item>
+    <style name="Theme.SlamzyPortal" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/slamzy_primary</item>
+        <item name="colorOnPrimary">@color/slamzy_on_primary</item>
+        <item name="colorSecondary">@color/slamzy_secondary</item>
+        <item name="colorOnSecondary">@color/slamzy_on_secondary</item>
+        <item name="colorSurface">@color/slamzy_surface</item>
+        <item name="colorSurfaceVariant">@color/slamzy_surface_variant</item>
+        <item name="colorOnSurface">@color/slamzy_on_surface</item>
+        <item name="colorOnSurfaceVariant">@color/slamzy_on_surface_muted</item>
+        <item name="colorOutline">@color/slamzy_outline</item>
+        <item name="colorError">@color/slamzy_error</item>
+        <item name="android:colorBackground">@color/slamzy_bg</item>
+        <item name="android:statusBarColor">@color/slamzy_bg</item>
+        <item name="android:navigationBarColor">@color/slamzy_bg</item>
+        <item name="android:windowBackground">@color/slamzy_bg</item>
     </style>
 
-    <style name="Theme.SlamzyPortal.Fullscreen" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <style name="Theme.SlamzyPortal.Fullscreen" parent="Theme.SlamzyPortal">
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowBackground">#000000</item>
     </style>

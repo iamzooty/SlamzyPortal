@@ -26,11 +26,12 @@ object ConnectionConstants {
     const val CONTROL_PORT = 38400
     const val MEDIA_UDP_PORT = 38401
     const val ADB_FORWARD_PORT = 38402
+    const val WIFI_DISCOVERY_UDP_PORT = 38404
     const val AOA_MANUFACTURER = "SlamzyPortal"
     const val AOA_MODEL = "SlamzyPortalDisplay"
     const val AOA_DESCRIPTION = "SLAMZY PORTAL USB-C Primary Display & Input"
     const val AOA_VERSION = "0.1"
-    const val AOA_URI = "https://github.com/slamzyportal"
+    const val AOA_URI = "https://github.com/iamzooty/SlamzyPortal"
     const val AOA_SERIAL = "SLAMZY-0001"
     const val PROTOCOL_VERSION: Byte = 0x01
     const val HEARTBEAT_INTERVAL_MS = 1000L
@@ -67,7 +68,7 @@ object TransportPriority {
 object WiFiGamingNotice {
     const val TITLE = "Wi-Fi Not Advised for Competitive Gaming"
     const val MESSAGE =
-        "Local Wi-Fi (_slamzyportal._tcp) is a secondary fallback. Your Compute device needs its Wi-Fi radio for online multiplayer game traffic, and wireless contention adds latency and jitter. Connect via USB-C for competitive gaming."
+        "Local Wi-Fi (_slamzyportal._tcp) is a secondary fallback. Your Compute Node needs its Wi-Fi radio for online multiplayer game traffic, and wireless contention adds latency and jitter. Connect via USB-C for competitive gaming."
     const val ACTION_SWITCH_USB = "Use USB-C Instead"
     const val ACTION_PROCEED_WIFI = "Proceed on Wi-Fi Anyway"
 }
@@ -78,13 +79,28 @@ enum class WiFiNoticeTriggerReason {
     CONNECTION_STARTED
 }
 
-data class WiFiNoticeEvent(
+object WifiGamingWarningPolicy {
+    const val ALLOW_SUPPRESSION = false
+
+    fun requiresWarning(mode: TransportMode): Boolean = mode == TransportMode.WIFI_NSD
+}
+
+data class WifiGamingWarning(
     val triggerCount: Int,
     val reason: WiFiNoticeTriggerReason,
     val title: String,
     val message: String,
-    val timestampMs: Long
-)
+    val timestampMs: Long,
+    val suppressible: Boolean = WifiGamingWarningPolicy.ALLOW_SUPPRESSION
+) {
+    init {
+        require(!suppressible) {
+            "Wi-Fi competitive-gaming warning must never be suppressed"
+        }
+    }
+}
+
+typealias WiFiNoticeEvent = WifiGamingWarning
 
 class WiFiGamingNoticeTracker(
     private val clockMs: () -> Long = { System.currentTimeMillis() }
@@ -94,17 +110,18 @@ class WiFiGamingNoticeTracker(
     fun onTransportSelectedOrUsed(
         mode: TransportMode,
         reason: WiFiNoticeTriggerReason
-    ): WiFiNoticeEvent? {
-        if (mode != TransportMode.WIFI_NSD) {
+    ): WifiGamingWarning? {
+        if (!WifiGamingWarningPolicy.requiresWarning(mode)) {
             return null
         }
         val count = triggers.incrementAndGet()
-        return WiFiNoticeEvent(
+        return WifiGamingWarning(
             triggerCount = count,
             reason = reason,
             title = WiFiGamingNotice.TITLE,
             message = WiFiGamingNotice.MESSAGE,
-            timestampMs = clockMs()
+            timestampMs = clockMs(),
+            suppressible = false
         )
     }
 

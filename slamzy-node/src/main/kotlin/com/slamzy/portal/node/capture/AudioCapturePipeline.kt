@@ -1,15 +1,11 @@
 package com.slamzy.portal.node.capture
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
-import android.media.projection.MediaProjection
-import androidx.core.content.ContextCompat
+import android.media.MediaRecorder
+import android.os.Build
 import com.slamzy.portal.core.protocol.FrameFragmenter
 import com.slamzy.portal.core.protocol.PortalChannel
 import com.slamzy.portal.core.protocol.PortalFrame
@@ -19,9 +15,12 @@ import com.slamzy.portal.core.transport.ConnectionConstants
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Headless internal audio capture pipeline using `MediaRecorder.AudioSource.REMOTE_SUBMIX`
+ * under `uid=0` (no MediaProjection required). Optional and degrades gracefully if blocked by OEM policy.
+ */
 class AudioCapturePipeline(
-    private val context: Context,
-    private val mediaProjection: MediaProjection,
+    private val context: Context?,
     private val onAudioFrame: (PortalFrame) -> Unit,
     private val onError: (Throwable) -> Unit = {}
 ) {
@@ -33,23 +32,9 @@ class AudioCapturePipeline(
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
 
-    fun hasRecordPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
-        if (!hasRecordPermission()) {
-            return false
-        }
-
-        val config = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .build()
+        if (running.get()) return true
 
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -68,29 +53,39 @@ class AudioCapturePipeline(
         ).coerceAtLeast(frameBytes * 4)
 
         val record = try {
-            AudioRecord.Builder()
+            val builder = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(minBuf)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context != null) {
+                runCatching { builder.setContext(context) }
+            }
+            builder.build()
         } catch (t: Throwable) {
             onError(t)
             return false
         }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
+            runCatching { record.release() }
             return false
         }
 
-        audioRecord = record
-        running.set(true)
-        record.startRecording()
+        return try {
+            audioRecord = record
+            running.set(true)
+            record.startRecording()
 
-        val thread = Thread({ readLoop(record, frameBytes) }, "slamzy-audio-capture")
-        captureThread = thread
-        thread.start()
-        return true
+            val thread = Thread({ readLoop(record, frameBytes) }, "slamzy-audio-capture")
+            captureThread = thread
+            thread.start()
+            true
+        } catch (t: Throwable) {
+            running.set(false)
+            releaseRecord()
+            onError(t)
+            false
+        }
     }
 
     fun stop() {
@@ -145,6 +140,35 @@ class AudioCapturePipeline(
             if (running.get()) {
                 onError(t)
             }
+        }
+    }
+
+    companion object {
+        @SuppressLint("MissingPermission")
+        fun isRemoteSubmixAvailable(context: Context?): Boolean {
+            return runCatching {
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(ConnectionConstants.AUDIO_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build()
+                val minBuf = AudioRecord.getMinBufferSize(
+                    ConnectionConstants.AUDIO_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(3840 * 2)
+                val builder = AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(minBuf)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context != null) {
+                    runCatching { builder.setContext(context) }
+                }
+                val probe = builder.build()
+                val ok = probe.state == AudioRecord.STATE_INITIALIZED
+                probe.release()
+                ok
+            }.getOrDefault(false)
         }
     }
 }

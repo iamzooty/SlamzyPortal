@@ -62,7 +62,6 @@ class InputAndRestoreModelTest {
     fun pointerLifecycleTrackerDropsStaleMoveAndDrainsAllReleasesOnDisconnect() {
         val tracker = PointerLifecycleTracker()
 
-        // Stale MOVE with no active pointer must be dropped
         val staleMove = TouchInputPacket(
             action = TouchAction.MOVE,
             actionIndex = 0,
@@ -146,23 +145,20 @@ class InputAndRestoreModelTest {
         assertEquals(0f, release.leftX, 0.0001f)
         assertEquals(0f, release.rightTrigger, 0.0001f)
 
-        // Second drain is empty once cleared
         assertTrue(tracker.drainAllReleases(eventTimeMs = 1600L).gamepadReleases.isEmpty())
     }
 
     @Test
-    fun sessionRestoreModelPlansOrderedIdempotentRestore() {
+    fun sessionRestoreModelPlansOrderedIdempotentRestoreWithoutWmSizeOrDensity() {
         val model = SessionRestoreModel()
         model.captureBaseline(
             SavedNodeDeviceState(
-                originalWmSize = "1080x2400",
-                originalWmDensity = 440,
                 originalBrightness = 120,
                 originalScreenBlanked = false,
                 chargingModified = false,
                 originalChargingEnabled = true,
                 uinputDevicesActive = false,
-                mediaProjectionActive = false
+                capturerActive = false
             )
         )
 
@@ -170,26 +166,33 @@ class InputAndRestoreModelTest {
         assertTrue(model.planRestoreSteps().isEmpty())
 
         model.markUinputActive(true)
-        model.markDisplayModified(sizeModified = true, densityModified = true)
         model.markDevicePowerModified(blanked = true, brightnessModified = true, chargingModified = true)
-        model.markMediaProjectionActive(true)
+        model.markCapturerActive(true)
 
+        assertTrue(model.uinputActive)
+        assertTrue(model.powerModeBlanked)
+        assertTrue(model.brightnessModified)
+        assertTrue(model.chargingModified)
+        assertTrue(model.capturerActive)
         assertTrue(model.isRestorePending())
         assertEquals(
             listOf(
                 RestoreStep.RELEASE_INPUTS,
                 RestoreStep.DESTROY_UINPUT,
-                RestoreStep.RESTORE_DISPLAY_SIZE,
-                RestoreStep.RESTORE_DISPLAY_DENSITY,
                 RestoreStep.RESTORE_SCREEN_BLANK_AND_BRIGHTNESS,
                 RestoreStep.RESTORE_CHARGING,
-                RestoreStep.RELEASE_MEDIA_PROJECTION
+                RestoreStep.RELEASE_CAPTURER
             ),
             model.planRestoreSteps()
         )
 
         model.markRestoreCompleted()
         assertFalse(model.isRestorePending())
+        assertFalse(model.uinputActive)
+        assertFalse(model.powerModeBlanked)
+        assertFalse(model.brightnessModified)
+        assertFalse(model.chargingModified)
+        assertFalse(model.capturerActive)
         assertTrue(model.planRestoreSteps().isEmpty())
     }
 }

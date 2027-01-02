@@ -25,7 +25,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
@@ -43,6 +42,7 @@ class UsbAoaHostTransport(
         private const val AOA_SEND_STRING = 52
         private const val AOA_START_ACCESSORY = 53
         private const val USB_TIMEOUT_MS = 1500
+        private const val MAX_BULK_WRITE_CHUNK_BYTES = 16_000
     }
 
     override val mode: TransportMode = TransportMode.USB_AOA
@@ -70,7 +70,7 @@ class UsbAoaHostTransport(
             onLog("USB: Device already in AOA accessory mode")
             initialDevice
         } else {
-            onLog("USB: Initiating AOA 2.0 control handshake...")
+            onLog("USB: Initiating AOA 2.0 control handshake (51/52/53)...")
             initiateAoaHandshake(manager, initialDevice)
             onLog("USB: Waiting for AOA accessory re-enumeration...")
             awaitAccessoryReenumeration(manager)
@@ -335,7 +335,6 @@ class UsbAoaHostTransport(
                             limit = n
                             break
                         }
-                        // Timeout (n < 0 or n == 0): continue loop while connection stays open
                     }
                     if (closed || Thread.currentThread().isInterrupted || n <= 0) return -1
                 }
@@ -365,9 +364,8 @@ class UsbAoaHostTransport(
                 try {
                     val data = frame.encode()
                     var offset = 0
-                    val maxChunk = outEndpoint.maxPacketSize.coerceAtLeast(512).coerceAtMost(16384)
                     while (offset < data.size && !closed) {
-                        val chunkLen = minOf(maxChunk * 16, data.size - offset)
+                        val chunkLen = minOf(MAX_BULK_WRITE_CHUNK_BYTES, data.size - offset)
                         val chunk = if (offset == 0 && chunkLen == data.size) {
                             data
                         } else {

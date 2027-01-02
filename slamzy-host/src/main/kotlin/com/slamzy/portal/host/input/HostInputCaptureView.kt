@@ -5,6 +5,7 @@ import android.util.AttributeSet
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.FrameLayout
+import com.slamzy.portal.core.display.ViewportRect
 import com.slamzy.portal.core.input.GamepadInputPacket
 import com.slamzy.portal.core.input.KeyInputPacket
 import com.slamzy.portal.core.input.ReleaseAllBundle
@@ -18,7 +19,10 @@ class HostInputCaptureView @JvmOverloads constructor(
 
     val inputMapper = HostInputMapper()
 
+    @Volatile
     private var streamWidth: Int = 1920
+
+    @Volatile
     private var streamHeight: Int = 1080
 
     var onTouchPacket: ((TouchInputPacket) -> Unit)? = null
@@ -36,13 +40,24 @@ class HostInputCaptureView @JvmOverloads constructor(
         requestFocus()
     }
 
-    fun setStreamResolution(width: Int, height: Int) {
-        streamWidth = width.coerceAtLeast(1)
-        streamHeight = height.coerceAtLeast(1)
+    fun updateStreamDimensions(widthPx: Int, heightPx: Int) {
+        streamWidth = widthPx.coerceAtLeast(1)
+        streamHeight = heightPx.coerceAtLeast(1)
         if (this.width > 0 && this.height > 0) {
-            inputMapper.updateViewport(this.width.toFloat(), this.height.toFloat(), streamWidth, streamHeight)
+            inputMapper.updateViewport(
+                this.width.toFloat(),
+                this.height.toFloat(),
+                streamWidth,
+                streamHeight
+            )
         }
     }
+
+    fun setStreamResolution(width: Int, height: Int) {
+        updateStreamDimensions(width, height)
+    }
+
+    fun currentViewport(): ViewportRect = inputMapper.currentViewport()
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -73,8 +88,10 @@ class HostInputCaptureView @JvmOverloads constructor(
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        // Allow Android Back button to be handled by Activity unless captured otherwise
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.source and android.view.InputDevice.SOURCE_GAMEPAD == 0) {
+        // Allow Android Back button to be handled by Activity unless captured from a gamepad
+        if (event.keyCode == KeyEvent.KEYCODE_BACK &&
+            (event.source and android.view.InputDevice.SOURCE_GAMEPAD) == 0
+        ) {
             return super.dispatchKeyEvent(event)
         }
         when (val mapped = inputMapper.onAndroidKeyEvent(event)) {

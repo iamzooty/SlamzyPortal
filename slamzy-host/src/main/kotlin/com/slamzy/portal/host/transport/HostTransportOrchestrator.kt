@@ -2,18 +2,21 @@ package com.slamzy.portal.host.transport
 
 import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.DisplayProfile
-import com.slamzy.portal.core.display.StreamQualityPreset
-import com.slamzy.portal.core.display.VideoCodec
+import com.slamzy.portal.core.display.NodeDisplayCapabilities
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.protocol.ControlPayloadCodec
 import com.slamzy.portal.core.protocol.DisplayProfilePayload
 import com.slamzy.portal.core.protocol.FrameReassembler
 import com.slamzy.portal.core.protocol.HeartbeatPayload
+import com.slamzy.portal.core.protocol.NodeActionPayload
+import com.slamzy.portal.core.protocol.NodeActionType
 import com.slamzy.portal.core.protocol.PacketLossTracker
 import com.slamzy.portal.core.protocol.PortalChannel
 import com.slamzy.portal.core.protocol.PortalFrame
 import com.slamzy.portal.core.protocol.PortalOpcode
 import com.slamzy.portal.core.protocol.PortalProtocol
 import com.slamzy.portal.core.protocol.ReassemblyResult
+import com.slamzy.portal.core.protocol.StreamConfigUpdatePayload
 import com.slamzy.portal.core.protocol.StreamStartPayload
 import com.slamzy.portal.core.protocol.StreamStopPayload
 import com.slamzy.portal.core.security.SessionAuth
@@ -46,11 +49,7 @@ sealed class TransportSelectionOutcome {
 data class ActiveSessionConfig(
     val displayProfile: DisplayProfile,
     val hostDeviceName: String,
-    val audioEnabled: Boolean,
-    val preferH265: Boolean,
-    val targetBitrateBps: Int,
-    val requestedPreset: StreamQualityPreset = StreamQualityPreset.FHD_60,
-    val allowNodeScaling: Boolean = true
+    val streamSettings: StreamSettings = StreamSettings()
 )
 
 class HostTransportOrchestrator(
@@ -68,6 +67,10 @@ class HostTransportOrchestrator(
 
     @Volatile
     var activeMode: TransportMode? = null
+        private set
+
+    @Volatile
+    var nodeCapabilities: NodeDisplayCapabilities? = null
         private set
 
     @Volatile
@@ -148,6 +151,14 @@ class HostTransportOrchestrator(
         return if (TransportPriority.shouldPreempt(current, preferred)) preferred else null
     }
 
+    suspend fun checkAvailablePreemption(): TransportMode? {
+        val current = activeMode ?: return null
+        val available = TransportPriority.orderedModes().filter { mode ->
+            mode.priorityOrder < current.priorityOrder && (clients[mode]?.isAvailable() == true)
+        }
+        return shouldPreemptCurrentWith(available)
+    }
+
     suspend fun performHandshake(
         channel: TransportChannel,
         config: ActiveSessionConfig,
@@ -156,7 +167,7 @@ class HostTransportOrchestrator(
     ): DisplayNegotiationResult {
         stateMachine.transitionTo(ConnectionState.AUTHENTICATING)
 
-        // 1. Wait for Node AUTH_CHALLENGE (bounded timeout so Host never hangs silently)
+        // 1. Wait for Node AUTH_CHALLENGE
         onProgress("Waiting for Compute Node AUTH_CHALLENGE (timeout ${handshakeTimeoutMs / 1000}s)...")
         val challengeFrame = withTimeoutOrNull(handshakeTimeoutMs) {
             channel.receiveFrame()
@@ -164,7 +175,7 @@ class HostTransportOrchestrator(
             runCatching { channel.close() }
             throw IOException(
                 "Timed out waiting for Node AUTH_CHALLENGE on ${channel.mode.displayLabel}. " +
-                    "Check Compute Node screen for USB Accessory permission prompt or status log."
+                    "Verify Node daemon is running and USB cable is connected."
             )
         }
         if (challengeFrame.opcode != PortalOpcode.AUTH_CHALLENGE) {
@@ -192,18 +203,11 @@ class HostTransportOrchestrator(
 
         // 3. Receive AUTH_RESULT (skip any stale retransmitted AUTH_CHALLENGE frames)
         onProgress("Waiting for Node AUTH_RESULT...")
-        var authResultFrame: PortalFrame? = null
-        val authResultDeadline = System.currentTimeMillis() + handshakeTimeoutMs
-        while (System.currentTimeMillis() < authResultDeadline) {
-            val remaining = (authResultDeadline - System.currentTimeMillis()).coerceAtLeast(100L)
-            val candidate = withTimeoutOrNull(remaining) { channel.receiveFrame() } ?: break
-            if (candidate.opcode == PortalOpcode.AUTH_CHALLENGE) {
-                continue
-            }
-            authResultFrame = candidate
-            break
-        }
-        val resolvedAuthResult = authResultFrame ?: run {
+        val resolvedAuthResult = receiveNextSkipping(
+            channel = channel,
+            timeoutMs = handshakeTimeoutMs,
+            skipOpcodes = setOf(PortalOpcode.AUTH_CHALLENGE)
+        ) ?: run {
             runCatching { channel.close() }
             throw IOException("Timed out waiting for Node AUTH_RESULT")
         }
@@ -215,10 +219,29 @@ class HostTransportOrchestrator(
             stateMachine.transitionTo(ConnectionState.ERROR)
             throw IOException("Authentication rejected by Compute node: ${authResult.reason}")
         }
-        onProgress("HMAC authenticated (${authResult.reason}); negotiating display profile...")
+        onProgress("HMAC authenticated (${authResult.reason}); waiting for NODE_CAPABILITIES...")
 
-        // 4. Negotiate DisplayProfile
+        // 4. Receive NODE_CAPABILITIES (skip any stale retransmitted AUTH_CHALLENGE frames)
         stateMachine.transitionTo(ConnectionState.NEGOTIATING)
+        val capsFrame = receiveNextSkipping(
+            channel = channel,
+            timeoutMs = handshakeTimeoutMs,
+            skipOpcodes = setOf(PortalOpcode.AUTH_CHALLENGE)
+        ) ?: run {
+            runCatching { channel.close() }
+            throw IOException("Timed out waiting for NODE_CAPABILITIES")
+        }
+        if (capsFrame.opcode != PortalOpcode.NODE_CAPABILITIES) {
+            throw IOException("Expected NODE_CAPABILITIES, received ${capsFrame.opcode}")
+        }
+        val capsPayload = ControlPayloadCodec.decodeNodeCapabilities(capsFrame.payload)
+        nodeCapabilities = capsPayload.capabilities
+        onProgress(
+            "Node caps: ${capsPayload.capabilities.nativeWidthPx}x${capsPayload.capabilities.nativeHeightPx} " +
+                "(panel ${capsPayload.capabilities.physicalRefreshRateHz}Hz); sending DISPLAY_PROFILE..."
+        )
+
+        // 5. Send DISPLAY_PROFILE carrying DisplayProfile + StreamSettings
         val profileFrame = PortalFrame(
             opcode = PortalOpcode.DISPLAY_PROFILE,
             channel = PortalChannel.CONTROL,
@@ -228,12 +251,18 @@ class HostTransportOrchestrator(
             fragIndex = 0,
             fragCount = 1,
             timestampUs = System.nanoTime() / 1000L,
-            payload = ControlPayloadCodec.encodeDisplayProfile(DisplayProfilePayload(config.displayProfile))
+            payload = ControlPayloadCodec.encodeDisplayProfile(
+                DisplayProfilePayload(
+                    profile = config.displayProfile,
+                    settings = config.streamSettings
+                )
+            )
         )
         if (!channel.sendFrame(profileFrame)) {
             throw IOException("Failed to send DISPLAY_PROFILE")
         }
 
+        // 6. Receive DISPLAY_CONFIG_ACK
         val ackFrame = withTimeoutOrNull(handshakeTimeoutMs) {
             channel.receiveFrame()
         } ?: run {
@@ -246,23 +275,12 @@ class HostTransportOrchestrator(
         val ack = ControlPayloadCodec.decodeDisplayConfigAck(ackFrame.payload)
         val result = ack.result
         negotiationResult = result
-        onProgress("Negotiated ${result.streamWidth}x${result.streamHeight}@${result.targetFps}fps (${result.codec.name}); sending STREAM_START...")
-
-        // 5. Send STREAM_START propagating preset & scaling preferences
-        val selectedCodec = if (config.preferH265 && VideoCodec.H265 in config.displayProfile.supportedCodecs) {
-            VideoCodec.H265
-        } else {
-            result.codec
-        }
-        val startPayload = StreamStartPayload(
-            audioEnabled = config.audioEnabled,
-            targetBitrateBps = result.bitrateBps.coerceAtMost(config.targetBitrateBps.coerceAtLeast(2_000_000)),
-            codec = selectedCodec,
-            maxWidth = config.requestedPreset.maxWidth,
-            maxHeight = config.requestedPreset.maxHeight,
-            targetFps = config.requestedPreset.targetFps,
-            allowNodeScaling = config.allowNodeScaling
+        onProgress(
+            "Negotiated ${result.streamWidth}x${result.streamHeight}@${result.targetFps}fps " +
+                "(${result.codec.name}, NodeEncMax=${result.nodeEncoderMaxFps}fps); sending STREAM_START..."
         )
+
+        // 7. Send STREAM_START carrying StreamSettings
         val startFrame = PortalFrame(
             opcode = PortalOpcode.STREAM_START,
             channel = PortalChannel.CONTROL,
@@ -272,14 +290,30 @@ class HostTransportOrchestrator(
             fragIndex = 0,
             fragCount = 1,
             timestampUs = System.nanoTime() / 1000L,
-            payload = ControlPayloadCodec.encodeStreamStart(startPayload)
+            payload = ControlPayloadCodec.encodeStreamStart(StreamStartPayload(config.streamSettings))
         )
         if (!channel.sendFrame(startFrame)) {
             throw IOException("Failed to send STREAM_START")
         }
 
+        lossTracker.reset()
         stateMachine.transitionTo(ConnectionState.STREAMING)
         return result
+    }
+
+    private suspend fun receiveNextSkipping(
+        channel: TransportChannel,
+        timeoutMs: Long,
+        skipOpcodes: Set<PortalOpcode>
+    ): PortalFrame? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(100L)
+            val candidate = withTimeoutOrNull(remaining) { channel.receiveFrame() } ?: return null
+            if (candidate.opcode in skipOpcodes) continue
+            return candidate
+        }
+        return null
     }
 
     suspend fun attemptReconnect(
@@ -313,6 +347,42 @@ class HostTransportOrchestrator(
         } catch (_: Throwable) {
             false
         }
+    }
+
+    suspend fun sendStreamConfigUpdate(settings: StreamSettings): Boolean {
+        val channel = activeChannel ?: return false
+        val frame = PortalFrame(
+            opcode = PortalOpcode.STREAM_CONFIG_UPDATE,
+            channel = PortalChannel.CONTROL,
+            flags = PortalProtocol.FLAG_RELIABLE,
+            sequence = sequenceGen.getAndIncrement(),
+            frameId = 0,
+            fragIndex = 0,
+            fragCount = 1,
+            timestampUs = System.nanoTime() / 1000L,
+            payload = ControlPayloadCodec.encodeStreamConfigUpdate(StreamConfigUpdatePayload(settings))
+        )
+        return channel.sendFrame(frame)
+    }
+
+    suspend fun sendNodeAction(action: NodeActionPayload): Boolean {
+        val channel = activeChannel ?: return false
+        val frame = PortalFrame(
+            opcode = PortalOpcode.NODE_ACTION,
+            channel = PortalChannel.CONTROL,
+            flags = PortalProtocol.FLAG_RELIABLE,
+            sequence = sequenceGen.getAndIncrement(),
+            frameId = 0,
+            fragIndex = 0,
+            fragCount = 1,
+            timestampUs = System.nanoTime() / 1000L,
+            payload = ControlPayloadCodec.encodeNodeAction(action)
+        )
+        return channel.sendFrame(frame)
+    }
+
+    suspend fun requestKeyframe(): Boolean {
+        return sendNodeAction(NodeActionPayload(action = NodeActionType.REQUEST_KEYFRAME))
     }
 
     suspend fun sendPing(): Boolean {
@@ -365,9 +435,12 @@ class HostTransportOrchestrator(
         onAudioFrame: (PortalFrame) -> Unit,
         onTelemetry: (TelemetrySnapshot) -> Unit,
         onStreamStopped: (String) -> Unit,
-        onErrorNotice: (String, String) -> Unit
+        onErrorNotice: (String, String) -> Unit,
+        onDisplayConfigUpdated: (DisplayNegotiationResult) -> Unit = {}
     ) {
-        lossTracker.recordSequence(frame.sequence)
+        if (frame.channel == PortalChannel.VIDEO) {
+            lossTracker.recordSequence(frame.sequence)
+        }
         when (frame.opcode) {
             PortalOpcode.VIDEO_NAL_UNIT -> {
                 if (frame.fragCount <= 1) {
@@ -389,6 +462,16 @@ class HostTransportOrchestrator(
                         is ReassemblyResult.Pending -> Unit
                         is ReassemblyResult.Dropped -> Unit
                     }
+                }
+            }
+            PortalOpcode.DISPLAY_CONFIG_ACK -> {
+                try {
+                    val ack = ControlPayloadCodec.decodeDisplayConfigAck(frame.payload)
+                    negotiationResult = ack.result
+                    lossTracker.reset()
+                    onDisplayConfigUpdated(ack.result)
+                } catch (_: IllegalArgumentException) {
+                    onErrorNotice("MALFORMED_DISPLAY_ACK", "Ignored malformed DISPLAY_CONFIG_ACK payload")
                 }
             }
             PortalOpcode.HEARTBEAT_PONG -> {
@@ -466,6 +549,7 @@ class HostTransportOrchestrator(
         }
         activeChannel = null
         activeMode = null
+        nodeCapabilities = null
         negotiationResult = null
         reassembler.clear()
         audioReassembler.clear()

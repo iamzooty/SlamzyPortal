@@ -1,9 +1,13 @@
 package com.slamzy.portal.core
 
+import com.slamzy.portal.core.display.CaptureMode
+import com.slamzy.portal.core.display.CodecCapabilityRange
+import com.slamzy.portal.core.display.CodecPreference
 import com.slamzy.portal.core.display.DisplayNegotiator
 import com.slamzy.portal.core.display.DisplayProfile
 import com.slamzy.portal.core.display.DisplayScalerMath
-import com.slamzy.portal.core.display.StreamQualityPreset
+import com.slamzy.portal.core.display.NodeDisplayCapabilities
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.session.ConnectionState
 import com.slamzy.portal.core.session.HeartbeatConfig
@@ -14,67 +18,227 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class DisplayAndHeartbeatTest {
 
     @Test
-    fun displayNegotiatorClampsResolutionFpsAndCodecs() {
-        val host720p60 = DisplayProfile(
-            widthPx = 1280,
-            heightPx = 720,
+    fun dynamicFpsNegotiates144HzAnd165HzWithoutHardcodedCapsAndDecouplesNodePanelRefresh() {
+        val nodeCaps = NodeDisplayCapabilities(
+            nativeWidthPx = 720,
+            nativeHeightPx = 1612,
             densityDpi = 320,
-            refreshRateHz = 60,
+            physicalRefreshRateHz = 90,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            encoderCapabilities = mapOf(
+                VideoCodec.H265 to CodecCapabilityRange(
+                    maxWidth = 1920,
+                    maxHeight = 1080,
+                    widthAlignment = 16,
+                    heightAlignment = 16,
+                    maxFpsAtDefault = 165,
+                    fpsLimitsByHeight = mapOf(720 to 165, 1080 to 144)
+                )
+            )
+        )
+
+        val host144 = DisplayProfile(
+            widthPx = 2400,
+            heightPx = 1080,
+            densityDpi = 420,
+            maxRefreshRateHz = 144,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            decoderCapabilities = mapOf(
+                VideoCodec.H265 to CodecCapabilityRange(
+                    maxWidth = 1920,
+                    maxHeight = 1080,
+                    maxFpsAtDefault = 144,
+                    fpsLimitsByHeight = mapOf(720 to 165, 1080 to 144)
+                )
+            )
+        )
+
+        val auto144 = DisplayNegotiator.negotiate(
+            hostProfile = host144,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(fpsLimit = 0, codecPreference = CodecPreference.AUTO)
+        )
+        assertEquals(144, auto144.targetFps)
+        assertEquals(144, auto144.hostMaxRefreshRateHz)
+        assertEquals(144, auto144.hostDecoderMaxFps)
+        assertEquals(165, auto144.nodeEncoderMaxFps)
+        assertEquals(90, auto144.nodePhysicalRefreshRateHz)
+        assertEquals(VideoCodec.H265, auto144.codec)
+
+        val host165 = host144.copy(
+            maxRefreshRateHz = 165,
+            decoderCapabilities = mapOf(
+                VideoCodec.H265 to CodecCapabilityRange(
+                    maxWidth = 1920,
+                    maxHeight = 1080,
+                    maxFpsAtDefault = 165,
+                    fpsLimitsByHeight = mapOf(720 to 165, 1080 to 165)
+                )
+            )
+        )
+        val auto165 = DisplayNegotiator.negotiate(
+            hostProfile = host165,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(fpsLimit = 0)
+        )
+        assertEquals(165, auto165.targetFps)
+
+        val capped120 = DisplayNegotiator.negotiate(
+            hostProfile = host165,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(fpsLimit = 120)
+        )
+        assertEquals(120, capped120.targetFps)
+
+        val overRequested240 = DisplayNegotiator.negotiate(
+            hostProfile = host165,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(fpsLimit = 240)
+        )
+        assertEquals(165, overRequested240.targetFps)
+    }
+
+    @Test
+    fun portrait720x1612IsNotCrushedAgainstLandscape1920x1080CodecBounds() {
+        val tecnoKj5Node = NodeDisplayCapabilities(
+            nativeWidthPx = 720,
+            nativeHeightPx = 1612,
+            densityDpi = 320,
+            physicalRefreshRateHz = 90,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            encoderCapabilities = mapOf(
+                VideoCodec.H264 to CodecCapabilityRange(maxWidth = 1920, maxHeight = 1080, maxFpsAtDefault = 60),
+                VideoCodec.H265 to CodecCapabilityRange(maxWidth = 1920, maxHeight = 1080, maxFpsAtDefault = 60)
+            )
+        )
+        val hostLandscapeProfile = DisplayProfile(
+            widthPx = 2400,
+            heightPx = 1080,
+            densityDpi = 420,
+            maxRefreshRateHz = 120,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            maxDecodeWidth = 1920,
+            maxDecodeHeight = 1080,
+            maxDecodeFps = 120
+        )
+
+        val result = DisplayNegotiator.negotiate(
+            hostProfile = hostLandscapeProfile,
+            nodeCaps = tecnoKj5Node,
+            settings = StreamSettings(resolutionScale = 1.0f)
+        )
+
+        assertEquals(720, result.streamWidth)
+        assertEquals(1616, result.streamHeight)
+        assertEquals(0, result.streamWidth % 16)
+        assertEquals(0, result.streamHeight % 16)
+        assertTrue(tecnoKj5Node.encoderCapabilitiesFor(result.codec).isSizeSupported(result.streamWidth, result.streamHeight))
+
+        val tallPortrait1080x2400 = tecnoKj5Node.copy(nativeWidthPx = 1080, nativeHeightPx = 2400)
+        val scaledTall = DisplayNegotiator.negotiate(
+            hostProfile = hostLandscapeProfile,
+            nodeCaps = tallPortrait1080x2400,
+            settings = StreamSettings(resolutionScale = 1.0f)
+        )
+        assertEquals(864, scaledTall.streamWidth)
+        assertEquals(1920, scaledTall.streamHeight)
+        val nativeRatio = 1080f / 2400f
+        val streamRatio = scaledTall.streamWidth.toFloat() / scaledTall.streamHeight.toFloat()
+        assertTrue(abs(nativeRatio - streamRatio) < 0.01f)
+    }
+
+    @Test
+    fun lowScaleUniformClampingPreservesAspectRatioBefore16PxAlignment() {
+        val nodeCaps = NodeDisplayCapabilities(
+            nativeWidthPx = 720,
+            nativeHeightPx = 1612,
+            densityDpi = 320,
+            physicalRefreshRateHz = 90,
+            supportedCodecs = setOf(VideoCodec.H264),
+            encoderCapabilities = mapOf(
+                VideoCodec.H264 to CodecCapabilityRange(maxWidth = 1920, maxHeight = 1080, maxFpsAtDefault = 60)
+            )
+        )
+        val hostProfile = DisplayProfile(
+            widthPx = 1920,
+            heightPx = 1080,
+            densityDpi = 400,
+            maxRefreshRateHz = 60,
             supportedCodecs = setOf(VideoCodec.H264),
             maxDecodeWidth = 1920,
             maxDecodeHeight = 1080,
             maxDecodeFps = 60
         )
 
-        val result = DisplayNegotiator.negotiate(
-            hostProfile = host720p60,
-            requestedPreset = StreamQualityPreset.FHD_120,
-            preferH265 = true,
-            allowNodeDisplayScaling = true
+        val lowScale = DisplayNegotiator.negotiate(
+            hostProfile = hostProfile,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(resolutionScale = 0.25f)
         )
 
-        assertEquals(1280, result.streamWidth)
-        assertEquals(720, result.streamHeight)
-        assertEquals(60, result.targetFps)
-        assertEquals(VideoCodec.H264, result.codec)
-        assertTrue(result.applyNodeScaling)
-        assertEquals(1280, result.nodeTargetWidth)
-        assertEquals(720, result.nodeTargetHeight)
-        assertEquals(320, result.nodeTargetDensityDpi)
+        assertEquals(320, lowScale.streamWidth)
+        assertEquals(720, lowScale.streamHeight)
+        assertEquals(0, lowScale.streamWidth % 16)
+        assertEquals(0, lowScale.streamHeight % 16)
+        val nativeAspect = 720f / 1612f
+        val streamAspect = lowScale.streamWidth.toFloat() / lowScale.streamHeight.toFloat()
+        assertTrue(abs(nativeAspect - streamAspect) < 0.02f)
+    }
 
-        val host1080p120 = DisplayProfile(
+    @Test
+    fun codecSelectionBitrateAndSettingsPropagateToNegotiationResult() {
+        val nodeCaps = NodeDisplayCapabilities(
+            nativeWidthPx = 1920,
+            nativeHeightPx = 1080,
+            densityDpi = 420,
+            physicalRefreshRateHz = 60,
+            supportedCodecs = setOf(VideoCodec.H264),
+            encoderCapabilities = mapOf(
+                VideoCodec.H264 to CodecCapabilityRange(maxWidth = 1920, maxHeight = 1080, maxFpsAtDefault = 60)
+            ),
+            audioCaptureAvailable = false
+        )
+        val hostProfile = DisplayProfile(
             widthPx = 2400,
             heightPx = 1080,
             densityDpi = 420,
-            refreshRateHz = 120,
+            maxRefreshRateHz = 120,
             supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
             maxDecodeWidth = 1920,
             maxDecodeHeight = 1080,
-            maxDecodeFps = 90
+            maxDecodeFps = 120
         )
 
-        val h265Result = DisplayNegotiator.negotiate(
-            hostProfile = host1080p120,
-            requestedPreset = StreamQualityPreset.FHD_120,
-            preferH265 = true,
-            allowNodeDisplayScaling = false
+        val result = DisplayNegotiator.negotiate(
+            hostProfile = hostProfile,
+            nodeCaps = nodeCaps,
+            settings = StreamSettings(
+                codecPreference = CodecPreference.H265,
+                audioEnabled = true,
+                blankNodeScreen = true,
+                disableNodeCharging = true,
+                captureMode = CaptureMode.VIRTUAL_DISPLAY,
+                bitrateBps = 25_000_000
+            )
         )
 
-        assertEquals(1920, h265Result.streamWidth)
-        assertEquals(1080, h265Result.streamHeight)
-        assertEquals(90, h265Result.targetFps)
-        assertEquals(VideoCodec.H265, h265Result.codec)
-        assertFalse(h265Result.applyNodeScaling)
-        assertNull(h265Result.nodeTargetWidth)
+        assertEquals(VideoCodec.H264, result.codec)
+        assertEquals(1920, result.streamWidth)
+        assertEquals(1072, result.streamHeight)
+        assertEquals(25_000_000, result.bitrateBps)
+        assertFalse(result.audioEnabled)
+        assertTrue(result.blankNodeScreen)
+        assertTrue(result.disableNodeCharging)
+        assertEquals(CaptureMode.VIRTUAL_DISPLAY, result.captureMode)
     }
 
     @Test
     fun displayScalerMathComputesLetterboxAndNormalizesCoordinates() {
-        // 2400x1080 view displaying 1920x1080 stream -> height=1080, width=1920, left=(2400-1920)/2=240
         val viewport = DisplayScalerMath.computeAspectFitViewport(2400f, 1080f, 1920, 1080)
         assertEquals(240f, viewport.leftPx, 0.01f)
         assertEquals(0f, viewport.topPx, 0.01f)
@@ -111,7 +275,6 @@ class DisplayAndHeartbeatTest {
         assertEquals(8, rtt)
         assertEquals(8, sm.estimatedRttMs)
 
-        // Timeout triggers RECONNECTING + input release + device state restore
         val timeoutTick = sm.onTick(nowMs = 5000L, lastInboundActivityMs = 1000L)
         assertEquals(ConnectionState.RECONNECTING, timeoutTick.newState)
         assertTrue(timeoutTick.shouldAttemptReconnect)
@@ -119,7 +282,6 @@ class DisplayAndHeartbeatTest {
         assertTrue(timeoutTick.restoreDeviceState)
         assertEquals(1, sm.reconnectAttempt)
 
-        // Subsequent attempts up to maxReconnectAttempts=3
         val attempt2 = sm.onTick(nowMs = 6000L, lastInboundActivityMs = 1000L)
         assertEquals(ConnectionState.RECONNECTING, attempt2.newState)
         assertEquals(2, sm.reconnectAttempt)
@@ -134,7 +296,6 @@ class DisplayAndHeartbeatTest {
         assertTrue(exhausted.releaseInputs)
         assertTrue(exhausted.restoreDeviceState)
 
-        // Recovery path resets reconnect attempt
         sm.transitionTo(ConnectionState.RECONNECTING)
         sm.onReconnectSucceeded()
         assertEquals(ConnectionState.STREAMING, sm.state)

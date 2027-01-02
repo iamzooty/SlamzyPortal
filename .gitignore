@@ -13,12 +13,13 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# Packaged Android binaries
+# Packaged Android binaries & CI-built native jniLibs
 *.apk
 *.ap_
 *.aab
 *.dex
 *.class
+slamzy-node/src/main/jniLibs/
 
 # Standalone uinput C helper build artifacts
 tools/uinput_helper/slamzy_uinput

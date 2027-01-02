@@ -6,11 +6,14 @@ import com.slamzy.portal.core.transport.TransportPriority
 import com.slamzy.portal.core.transport.WiFiGamingNotice
 import com.slamzy.portal.core.transport.WiFiGamingNoticeTracker
 import com.slamzy.portal.core.transport.WiFiNoticeTriggerReason
+import com.slamzy.portal.core.transport.WifiGamingWarning
+import com.slamzy.portal.core.transport.WifiGamingWarningPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class TransportAndWifiNoticeTest {
@@ -63,7 +66,35 @@ class TransportAndWifiNoticeTest {
     }
 
     @Test
-    fun wifiNoticeTrackerFiresEveryTimeWifiSelectedOrUsedAndNeverForUsb() {
+    fun connectionConstantsMatchSpec() {
+        assertEquals(38400, ConnectionConstants.CONTROL_PORT)
+        assertEquals(38401, ConnectionConstants.MEDIA_UDP_PORT)
+        assertEquals(38402, ConnectionConstants.ADB_FORWARD_PORT)
+        assertEquals(38404, ConnectionConstants.WIFI_DISCOVERY_UDP_PORT)
+        assertEquals("_slamzyportal._tcp.", ConnectionConstants.MDNS_SERVICE_TYPE)
+        assertEquals("_slamzyportal._tcp", ConnectionConstants.MDNS_NSD_TYPE)
+    }
+
+    @Test
+    fun wifiNoticeTrackerFiresEveryTimeWifiSelectedOrUsedAndNeverSuppresses() {
+        assertFalse(WifiGamingWarningPolicy.ALLOW_SUPPRESSION)
+        assertTrue(WifiGamingWarningPolicy.requiresWarning(TransportMode.WIFI_NSD))
+        assertFalse(WifiGamingWarningPolicy.requiresWarning(TransportMode.USB_AOA))
+
+        try {
+            WifiGamingWarning(
+                triggerCount = 1,
+                reason = WiFiNoticeTriggerReason.USER_SELECTED_WIFI,
+                title = WiFiGamingNotice.TITLE,
+                message = WiFiGamingNotice.MESSAGE,
+                timestampMs = 1000L,
+                suppressible = true
+            )
+            fail("Expected WifiGamingWarning with suppressible=true to fail")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
         var fakeTime = 1_000L
         val tracker = WiFiGamingNoticeTracker(clockMs = { fakeTime })
 
@@ -78,6 +109,7 @@ class TransportAndWifiNoticeTest {
         )
         assertNotNull(first)
         assertEquals(1, first!!.triggerCount)
+        assertFalse(first.suppressible)
         assertEquals(WiFiGamingNotice.TITLE, first.title)
         assertEquals(WiFiGamingNotice.MESSAGE, first.message)
         assertEquals(1_000L, first.timestampMs)
@@ -89,9 +121,7 @@ class TransportAndWifiNoticeTest {
         )
         assertNotNull(second)
         assertEquals(2, second!!.triggerCount)
+        assertFalse(second.suppressible)
         assertEquals(2, tracker.totalTriggers())
-
-        assertEquals("_slamzyportal._tcp.", ConnectionConstants.MDNS_SERVICE_TYPE)
-        assertEquals("_slamzyportal._tcp", ConnectionConstants.MDNS_NSD_TYPE)
     }
 }

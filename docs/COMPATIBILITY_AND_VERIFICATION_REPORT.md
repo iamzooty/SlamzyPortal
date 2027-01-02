@@ -1,67 +1,70 @@
-# SLAMZY PORTAL V0.1 — Compatibility & Hardware Verification Report
+# SLAMZY PORTAL — Compatibility & Verification Report
 
-This document tracks the physical-device validation matrix required for **SLAMZY PORTAL V0.1** sign-off. Automated unit, protocol, security, and APK assembly checks run in GitHub Actions (`.github/workflows/build.yml`); the checks below require physical Android 10+ Host and rooted Compute hardware.
+This report tracks automated verification baselines and physical-device validation for **SLAMZY PORTAL** (reference Node target: **TECNO KJ5 / SPARK 20**, Android 13 SDK 33, `arm64-v8a`, MediaTek Helio G85, Magisk root; Host target: unrooted Android 10+ with USB-C OTG).
 
 ---
 
-## 1. Test Environment Metadata
+## 1. Automated Verification Coverage (CI `.github/workflows/build.yml`)
+
+| Suite / Step | What It Verifies |
+|---|---|
+| NDK `26.3.11579264` cross-compile | Compiles `tools/uinput_helper/slamzy_uinput.c` with `aarch64-linux-android29-clang -O2 -Wall -Wextra -Werror -fPIE -pie` -> `libslamzy_uinput.so` (`AArch64` ELF verified via `file` & `readelf -h`) |
+| `:slamzy-core:test` | 30-byte `PortalProtocol` framing/fragmentation/reassembly, `ControlPayloads` (`NODE_CAPABILITIES`, `STREAM_CONFIG_UPDATE`, `NODE_ACTION`), `SessionAuth` HMAC replay protection, `RootCommandAllowlist` (forbidding `wm size`/`wm density` and shell metacharacters), `DisplayNegotiator` (144 Hz / 165 Hz+ probing, no 30/60/120 cap, Node panel Hz decoupling, native aspect preservation), `TransportPriority` (`USB_AOA > USB_ETHERNET > USB_ADB > WIFI_NSD`), `WiFiGamingNoticeTracker` (non-suppressible), `PointerLifecycleTracker`, `SessionRestoreModel` |
+| `:slamzy-host:testDebugUnitTest` | `DisplayProfiler` refresh-rate & `VideoCapabilities` probing, `AspectRatioSurfaceView` / `DisplayScalerMath` aspect-fit viewport alignment, `HostTransportOrchestrator` handshake & live `DISPLAY_CONFIG_ACK` updates, `HostInputMapper` coordinate mapping, Wi-Fi notice policy |
+| `:slamzy-node:testDebugUnitTest` | `HeadlessSessionGuard`, `NodeSessionCoordinator` multi-transport multiplexing (`channel.mode`), `InputInjector` helper lookup & dimension updates, `RootManager` & `DeviceController` safe `SurfaceControl` blanking & restoration |
+| APK Packaging Verification | Confirms `lib/arm64-v8a/libslamzy_uinput.so` is bundled inside `slamzy-node/build/outputs/apk/debug/slamzy-node-debug.apk` (`useLegacyPackaging = true`, `extractNativeLibs = true`) |
+
+---
+
+## 2. Test Environment Metadata (Physical Hardware Sign-Off)
 
 | Field | Compute Device (`slamzy-node`) | Host Device (`slamzy-host`) |
 |---|---|---|
-| Device Model & SoC | `[FILL IN]` | `[FILL IN]` |
-| Android Version / API | `[Android 10–15 / API 29–35]` | `[Android 10–15 / API 29–35]` |
-| Root Mechanism | `[Magisk / KernelSU / APatch]` | `None (Unrooted)` |
-| USB-C Cable / Adapter | `[USB 3.x / USB 2.0 Data Cable]` | `[OTG Host Capable]` |
+| Device Model & SoC | `TECNO KJ5 / SPARK 20 (MediaTek Helio G85)` | `[FILL IN]` |
+| Android Version / API | `Android 13 / SDK 33 (arm64-v8a)` | `[Android 10–15 / SDK 29–35]` |
+| Root Mechanism | `Magisk (uid=0 verified)` | `None (Unrooted)` |
+| USB-C Cable / OTG Adapter | `[USB Data Cable / OTG Adapter]` | `[OTG Host Capable]` |
 | Build Commit / CI Run | `[CI Run URL / SHA]` | `[CI Run URL / SHA]` |
 
 ---
 
-## 2. Physical-Device Verification Matrix
+## 3. Physical-Device Verification Matrix
 
-### A. Onboarding, Root & Privilege Safety (`slamzy-node`)
+### A. Headless Zero-Touch Node & Native Input (`slamzy-node`)
 | Check ID | Verification Item | Expected Outcome | Status | Notes |
 |---|---|---|---|---|
-| `NODE-01` | Real `uid=0` root verification | Onboarding executes `id` under `su` and confirms `uid=0` (not `su` existence alone) | `[ ] PASS / [ ] FAIL` | |
-| `NODE-02` | `/dev/uinput` & `slamzy_uinput` probe | `/dev/uinput` accessible; `slamzy_uinput` creates Touch/Keyboard/Gamepad devices | `[ ] PASS / [ ] FAIL` | |
-| `NODE-03` | Fresh `MediaProjection` per session | Consent dialog requested on every start; no token reuse; `onStop()` cleans session | `[ ] PASS / [ ] FAIL` | |
-| `NODE-04` | Root allowlist enforcement | Rejects unauthenticated or non-allowlisted root requests; zero remote shell access | `[ ] PASS / [ ] FAIL` | |
+| `NODE-01` | Boot / launch headless supervision | `BootAndUsbReceiver` -> `NodeDaemonService` (`connectedDevice`) -> `SlamzyDaemonMain` (`uid=0`); zero interactive buttons or `MediaProjection` prompts | `[ ] PASS / [ ] FAIL` | |
+| `NODE-02` | Native `arm64-v8a` `/dev/uinput` helper | `libslamzy_uinput.so` executes cleanly from `nativeLibraryDir` against `/dev/uinput` (or `InputManagerGlobal` fallback) | `[ ] PASS / [ ] FAIL` | |
+| `NODE-03` | Zero `wm size` shrinkage | `adb shell wm size` remains unmodified (`Physical size` untouched) before, during, and after streaming | `[ ] PASS / [ ] FAIL` | |
+| `NODE-04` | Root allowlist & clean teardown | Rejects non-allowlisted root requests; restores `SurfaceControl` power mode & charging on disconnect/unplug | `[ ] PASS / [ ] FAIL` | |
 
 ### B. USB-C Primary Modes & Wi-Fi Fallback (`slamzy-host` <-> `slamzy-node`)
 | Check ID | Verification Item | Expected Outcome | Status | Measured Latency |
 |---|---|---|---|---|
-| `TRN-01` | **USB-C AOA 2.0 (`USB_AOA`)** | Plug-and-play Host <-> Node connection without Host root/ADB; streams & injects input | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
-| `TRN-02` | **USB-C Ethernet (`USB_ETHERNET`)** | Auto-detects `rndis*`/`usb*`/`eth*` peer without manual IP entry; HMAC auth passes | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
-| `TRN-03` | **USB-C ADB Tunnel (`USB_ADB`)** | Connects via `adb forward tcp:38402 tcp:38402`; full `SessionAuth` HMAC passes | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
-| `TRN-04` | **Wi-Fi Fallback (`_slamzyportal._tcp`)** | Auto-discovers via NSD; displays competitive gaming warning **every time** selected/used | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
-| `TRN-05` | **USB Priority Preemption** | Connecting USB-C takes priority over Wi-Fi; heartbeat reconnect recovers gracefully | `[ ] PASS / [ ] FAIL` | |
+| `TRN-01` | **USB-C AOA 2.0 (`USB_AOA`)** | Plug-and-play Host <-> Node over OTG; single `O_RDWR` `/dev/usb_accessory` open; streams & injects input | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
+| `TRN-02` | **USB-C Ethernet (`USB_ETHERNET`)** | Auto-detects `rndis*`/`usb*`/`ncm*`/`eth*` on TCP `38400` without manual IP entry | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
+| `TRN-03` | **USB-C ADB Tunnel (`USB_ADB`)** | Direct phone-to-phone ADB-over-USB (`DirectUsbAdbChannel`) and/or `adb forward tcp:38402` passes HMAC auth & streams | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
+| `TRN-04` | **Wi-Fi Fallback (`_slamzyportal._tcp` + UDP `38404`)** | Auto-discovers on LAN & `ap0` hotspot; shows competitive-gaming notice **every time** selected/started + persistent HUD `WIFI` badge | `[ ] PASS / [ ] FAIL` | `[ ] ms` |
+| `TRN-05` | **USB Priority Preemption** | Wired USB-C takes priority over Wi-Fi; reconnect/disconnect tears down cleanly | `[ ] PASS / [ ] FAIL` | |
 
-### C. Hardware Video & Audio Streaming
+### C. Dynamic Refresh-Rate, Hardware Video & Audio Streaming
 | Check ID | Verification Item | Expected Outcome | Status | Measured FPS / Bitrate |
 |---|---|---|---|---|
-| `VID-01` | **720p @ 60 FPS (H.264)** | Smooth `MediaCodec` encode -> `SurfaceView` decode; zero green frames or stalls | `[ ] PASS / [ ] FAIL` | `[ ] FPS / [ ] Mbps` |
-| `VID-02` | **1080p @ 60 FPS (H.264 / H.265)** | Crisp 1080p output matching negotiated `DISPLAY_PROFILE`; aspect ratio preserved | `[ ] PASS / [ ] FAIL` | `[ ] FPS / [ ] Mbps` |
-| `VID-03` | **1080p @ 90 / 120 FPS** *(if supported)* | Sustains high-refresh profile on capable hardware; falls back cleanly if capped | `[ ] PASS / [ ] FAIL / [ ] N/A` | `[ ] FPS / [ ] Mbps` |
-| `AUD-01` | **`AudioPlaybackCapture` -> `AudioTrack`** | Internal game audio plays synchronized on Host; mute/disable toggle works cleanly | `[ ] PASS / [ ] FAIL` | |
+| `VID-01` | **Host Refresh Probing & Node Decoupling** | `HostMainActivity` displays probed Host max refresh (e.g. `120 / 144 / 165 Hz`) and negotiates up to Node encoder limit (`c2.mtk.*`), decoupled from Node `90 Hz` panel | `[ ] PASS / [ ] FAIL` | `[ ] FPS / [ ] Mbps` |
+| `VID-02` | **Native Aspect Ratio (`Mirror` & `Virtual Display`)** | Portrait/landscape rotation updates `DISPLAY_CONFIG_ACK` & `ViewportRect` dynamically with zero stretching or double-shrinking | `[ ] PASS / [ ] FAIL` | `[ ] FPS / [ ] Mbps` |
+| `VID-03` | **Live `NodeSettingsBottomSheet` Reconfig** | Changing resolution scale, FPS, bitrate, or requesting `Keyframe` mid-session applies cleanly without dropping session | `[ ] PASS / [ ] FAIL` | |
+| `AUD-01` | **`REMOTE_SUBMIX` -> `AudioTrack`** | Internal game audio plays synchronized on Host; live audio toggle works cleanly | `[ ] PASS / [ ] FAIL` | |
 
-### D. Root Input Injection (`/dev/uinput`) & Gamepad Playtesting
+### D. Input Injection & State Restoration
 | Check ID | Verification Item | Expected Outcome | Status | Notes |
 |---|---|---|---|---|
-| `INP-01` | Multi-touch (2–10 fingers) | Accurate display-relative coordinates in landscape/portrait; smooth pinch/aim | `[ ] PASS / [ ] FAIL` | |
-| `INP-02` | Hardware Keyboard | Key press/release and modifiers inject cleanly without stuck keys | `[ ] PASS / [ ] FAIL` | |
-| `INP-03` | Gamepad Analog Sticks & Triggers | Left/right sticks (`AXIS_X/Y/Z/RZ`), triggers (`LTRIGGER/RTRIGGER`), D-pad hat, face buttons | `[ ] PASS / [ ] FAIL` | |
-| `INP-04` | Disconnect / Cable Yank Cleanup | Zero stuck touch pointers, keys, or gamepad buttons after abrupt USB unplug | `[ ] PASS / [ ] FAIL` | |
-
-### E. Display Scaling, Power Controls & Full State Restoration
-| Check ID | Verification Item | Expected Outcome | Status | Notes |
-|---|---|---|---|---|
-| `DEV-01` | Optional `wm size` / `wm density` scaling | Applies Host-matched scaling and restores exact original size/DPI on exit/crash | `[ ] PASS / [ ] FAIL` | |
-| `DEV-02` | Screen dimming / blanking stability | Activates **only** after stream is stable; restores original brightness on stop/unplug | `[ ] PASS / [ ] FAIL` | |
-| `DEV-03` | Experimental charging control *(if supported)* | Capability-detected; restores original charging state on disconnect | `[ ] PASS / [ ] FAIL / [ ] N/A` | |
-| `DEV-04` | Floating Telemetry HUD | Displays FPS, Mbps, transport, RTT ms, resolution, and functional Disconnect button | `[ ] PASS / [ ] FAIL` | |
+| `INP-01` | Multi-touch (2–10 fingers) | Accurate 1:1 `ViewportRect` touch mapping in portrait & landscape | `[ ] PASS / [ ] FAIL` | |
+| `INP-02` | Hardware Keyboard & Gamepad | Key events, analog sticks, triggers, D-pad, and buttons inject accurately | `[ ] PASS / [ ] FAIL` | |
+| `INP-03` | Abrupt Cable-Yank Cleanup | `PointerLifecycleTracker` + `libslamzy_uinput.so` release all held touches/keys/buttons; Node screen & charging restore | `[ ] PASS / [ ] FAIL` | |
 
 ---
 
-## 3. Known Hardware Caveats to Record During Testing
-- Some vendor kernels restrict `AudioPlaybackCapture` for DRM-protected or `ALLOW_CAPTURE_BY_NONE` apps (expected Android OS security behavior).
-- Certain devices disable ConfigFS AOA endpoints when SELinux is enforcing unless configured via system USB gadget HAL; `USB_ETHERNET` and `USB_ADB` provide immediate USB-C alternatives for testing.
-- Experimental charging control sysfs nodes vary by PMIC (`input_suspend`, `charging_enabled`, `battery_charging_enabled`); capability detection automatically disables the toggle when unsupported.
+## 4. Reference Hardware Notes (TECNO KJ5 / MediaTek Helio G85)
+- **MediaTek Encoders**: `VideoEncoderPipeline` prioritizes `c2.mtk.hevc.encoder` / `c2.mtk.avc.encoder` (`OMX.MTK.*` fallback) with 16-pixel macroblock alignment, `KEY_REPEAT_PREVIOUS_FRAME_AFTER`, and CBR/VBR/low-latency fallback tiers.
+- **Physical Panel vs Virtual Capture**: TECNO KJ5's physical display runs at up to `90 Hz`, whereas `SurfaceControl.createDisplay` / virtual display capture is not clamped to `90 Hz` and negotiates up to the MediaTek encoder's `VideoCapabilities` limit at the chosen resolution.
+- **Audio Policy**: `REMOTE_SUBMIX` captures internal app audio when permitted by app/OEM policy and degrades gracefully (`audioAvailable = false`) otherwise.

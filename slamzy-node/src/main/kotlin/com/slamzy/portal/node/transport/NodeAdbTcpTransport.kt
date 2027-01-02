@@ -4,51 +4,61 @@ import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportChannel
 import com.slamzy.portal.core.transport.TransportMode
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Selectable USB-C fallback transport via ADB-over-USB port forwarding (`127.0.0.1:38402`).
- * All connections still undergo full app-level [com.slamzy.portal.core.security.SessionAuth]
- * HMAC challenge-response before any control, display, or input frame is accepted.
+ * Loopback TCP server on `127.0.0.1:38402` serving both PC-bridged `adb forward tcp:38402`
+ * and direct phone-to-phone ADB-over-USB bulk tunneling.
  */
-class UsbAdbServerTransport(
-    private val port: Int = ConnectionConstants.ADB_FORWARD_PORT
+class NodeAdbTcpTransport(
+    private val port: Int = ConnectionConstants.ADB_FORWARD_PORT,
+    private val onStatus: (String) -> Unit = {}
 ) : NodeTransportServer {
 
-    override val mode: TransportMode = TransportMode.USB_ADB
+    override val name: String = "USB-C ADB Tunnel (127.0.0.1:$port)"
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
+
+    @Volatile
+    var boundPort: Int = port
+        private set
 
     override fun start(onClientConnected: (TransportChannel) -> Unit, onError: (Throwable) -> Unit) {
         if (!running.compareAndSet(false, true)) return
 
         val thread = Thread({
             try {
-                val ss = ServerSocket(port, 4, InetAddress.getByName("127.0.0.1")).apply {
+                val ss = ServerSocket().apply {
                     reuseAddress = true
+                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 4)
                 }
                 serverSocket = ss
+                boundPort = ss.localPort
+                onStatus("ADB: Listening on 127.0.0.1:${ss.localPort}")
 
                 while (running.get()) {
                     val socket = ss.accept()
                     socket.tcpNoDelay = true
                     val channel = StreamTransportChannel(
-                        mode = mode,
+                        mode = TransportMode.USB_ADB,
                         input = socket.getInputStream(),
                         output = socket.getOutputStream(),
                         closeResources = { runCatching { socket.close() } }
                     )
                     onClientConnected(channel)
                 }
+            } catch (_: InterruptedException) {
+                // clean stop
             } catch (t: Throwable) {
                 if (running.get()) {
                     onError(t)
                 }
             }
-        }, "slamzy-usb-adb-server")
+        }, "slamzy-node-adb-server")
         acceptThread = thread
         thread.start()
     }

@@ -1,7 +1,5 @@
 package com.slamzy.portal.node
 
-import com.slamzy.portal.core.display.DisplayNegotiationResult
-import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.input.GamepadButtonBits
 import com.slamzy.portal.core.input.GamepadInputPacket
 import com.slamzy.portal.core.input.KeyInputPacket
@@ -11,16 +9,16 @@ import com.slamzy.portal.core.input.TouchPointerSample
 import com.slamzy.portal.core.security.RootCommandSpec
 import com.slamzy.portal.core.session.RestoreStep
 import com.slamzy.portal.core.session.SessionRestoreModel
-import com.slamzy.portal.node.capture.ProjectionSessionGuard
-import com.slamzy.portal.node.capture.ProjectionState
 import com.slamzy.portal.node.root.DeviceController
-import com.slamzy.portal.node.root.DisplayController
+import com.slamzy.portal.node.root.DisplayPowerController
+import com.slamzy.portal.node.root.InputEventFallback
 import com.slamzy.portal.node.root.InputInjector
 import com.slamzy.portal.node.root.ProcessRootExecutor
 import com.slamzy.portal.node.root.RootCommandResult
 import com.slamzy.portal.node.root.RootExecutor
 import com.slamzy.portal.node.root.RootManager
 import com.slamzy.portal.node.root.UinputProtocol
+import com.slamzy.portal.node.root.UinputSink
 import com.slamzy.portal.node.ui.NodeOnboardingChecker
 import com.slamzy.portal.node.ui.NodeOnboardingProbe
 import org.junit.Assert.assertArrayEquals
@@ -28,8 +26,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 
 class NodeRootAndSafetyTest {
 
@@ -37,8 +37,6 @@ class NodeRootAndSafetyTest {
         private var suPath: String? = "/system/bin/su",
         private var framework: String = "Magisk",
         private var idStdout: String = "uid=0(root) gid=0(root)",
-        private var wmSizeStdout: String = "Physical size: 1080x2400",
-        private var wmDensityStdout: String = "Physical density: 420",
         private var failCommandsContaining: String? = null
     ) : RootExecutor {
         val executedSpecs = mutableListOf<RootCommandSpec>()
@@ -52,8 +50,6 @@ class NodeRootAndSafetyTest {
             }
             return when {
                 cmd.startsWith("id") -> RootCommandResult(0, idStdout, "")
-                cmd == "wm size" -> RootCommandResult(0, wmSizeStdout, "")
-                cmd == "wm density" -> RootCommandResult(0, wmDensityStdout, "")
                 else -> RootCommandResult(0, "ok", "")
             }
         }
@@ -62,17 +58,48 @@ class NodeRootAndSafetyTest {
         override fun detectRootFramework(): String = framework
     }
 
+    private class FakeUinputSink : UinputSink {
+        val writtenFrames = mutableListOf<ByteArray>()
+        var opened = false
+        var closed = false
+
+        override fun open(): Boolean {
+            opened = true
+            return true
+        }
+
+        override fun writeBytes(bytes: ByteArray): Boolean {
+            writtenFrames.add(bytes.copyOf())
+            return true
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+
     @Test
-    fun rootManagerRejectsUnauthenticatedAndShellInjection() {
+    fun rootManagerRejectsWmDisplayMutationUnauthenticatedAndShellInjection() {
         val executor = FakeRootExecutor()
         val rootManager = RootManager(executor)
 
         val unauth = rootManager.executeNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1920", "height" to "1080"),
+            opName = "set_charging_enabled",
+            params = mapOf("enabled" to "false"),
             authenticated = false
         )
         assertTrue("Unauthenticated operation must fail", unauth.isFailure)
+
+        for (wmOp in listOf("set_display_size", "reset_display_size", "set_display_density", "reset_display_density")) {
+            assertTrue(
+                "wm display mutation $wmOp must be rejected",
+                rootManager.executeNamedOperation(
+                    opName = wmOp,
+                    params = mapOf("width" to "1280", "height" to "720", "dpi" to "320"),
+                    authenticated = true
+                ).isFailure
+            )
+        }
 
         val rawShell = rootManager.executeNamedOperation(
             opName = "shell",
@@ -82,28 +109,21 @@ class NodeRootAndSafetyTest {
         assertTrue("Unknown shell operation must fail", rawShell.isFailure)
 
         val metachar = rootManager.executeNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1920;id", "height" to "1080"),
+            opName = "set_usb_function",
+            params = mapOf("function" to "rndis;id"),
             authenticated = true
         )
         assertTrue("Shell metacharacters must fail", metachar.isFailure)
 
-        val outOfRange = rootManager.executeNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "99999", "height" to "1080"),
-            authenticated = true
-        )
-        assertTrue("Out-of-range resolution must fail", outOfRange.isFailure)
-
         assertTrue("No commands should have reached executor", executor.executedSpecs.isEmpty())
 
         val valid = rootManager.executeNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1920", "height" to "1080"),
+            opName = "set_usb_function",
+            params = mapOf("function" to "rndis,adb"),
             authenticated = true
         )
         assertTrue("Valid allowlisted operation must succeed", valid.isSuccess)
-        assertEquals(listOf("wm", "size", "1920x1080"), executor.executedSpecs.single().argv)
+        assertEquals(listOf("svc", "usb", "setFunctions", "rndis,adb"), executor.executedSpecs.single().argv)
     }
 
     @Test
@@ -143,7 +163,6 @@ class NodeRootAndSafetyTest {
 
     @Test
     fun uinputProtocolEncodesExactLittleEndianBinaryLayout() {
-        // CMD_CREATE_DEVICE: [0x01][deviceType][width:u16 LE][height:u16 LE]
         val createBytes = UinputProtocol.encodeCreateDevice(UinputProtocol.DEVICE_TOUCH, 1920, 1080)
         assertEquals(6, createBytes.size)
         val createBuf = ByteBuffer.wrap(createBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -152,7 +171,6 @@ class NodeRootAndSafetyTest {
         assertEquals(1920.toShort(), createBuf.short)
         assertEquals(1080.toShort(), createBuf.short)
 
-        // CMD_INPUT_EVENT: [0x02][deviceType][type:u16 LE][code:u16 LE][value:s32 LE]
         val eventBytes = UinputProtocol.encodeInputEvent(
             UinputProtocol.DEVICE_TOUCH,
             UinputProtocol.EV_ABS,
@@ -167,10 +185,13 @@ class NodeRootAndSafetyTest {
         assertEquals(UinputProtocol.ABS_MT_TRACKING_ID.toShort(), evBuf.short)
         assertEquals(-1, evBuf.int)
 
-        // CMD_DESTROY_DEVICE & CMD_SHUTDOWN
         assertArrayEquals(
             byteArrayOf(UinputProtocol.CMD_DESTROY_DEVICE, UinputProtocol.DEVICE_GAMEPAD),
             UinputProtocol.encodeDestroyDevice(UinputProtocol.DEVICE_GAMEPAD)
+        )
+        assertArrayEquals(
+            byteArrayOf(UinputProtocol.CMD_RELEASE_ALL),
+            UinputProtocol.encodeReleaseAll()
         )
         assertArrayEquals(
             byteArrayOf(UinputProtocol.CMD_SHUTDOWN),
@@ -208,9 +229,34 @@ class NodeRootAndSafetyTest {
         assertTrue(cancelEvents.any { it.code == UinputProtocol.BTN_TOUCH && it.value == 0 })
 
         val keyEvents = UinputProtocol.translateKeyPacket(KeyInputPacket(66, 0, isDown = true, metaState = 0, eventTimeMs = 130L))
+        assertEquals(UinputProtocol.DEVICE_KEYBOARD, keyEvents[0].deviceType)
         assertEquals(UinputProtocol.EV_KEY, keyEvents[0].type)
-        assertEquals(28, keyEvents[0].code) // ENTER -> KEY_ENTER(28)
+        assertEquals(28, keyEvents[0].code)
         assertEquals(1, keyEvents[0].value)
+
+        // Gamepad keycodes 96..110 (e.g. KEYCODE_BUTTON_A = 96) route to DEVICE_GAMEPAD
+        val btnAEvents = UinputProtocol.translateKeyPacket(KeyInputPacket(96, 0, isDown = true, metaState = 0, eventTimeMs = 135L))
+        assertEquals(UinputProtocol.DEVICE_GAMEPAD, btnAEvents[0].deviceType)
+        assertEquals(UinputProtocol.EV_KEY, btnAEvents[0].type)
+        assertEquals(UinputProtocol.BTN_SOUTH, btnAEvents[0].code)
+        assertEquals(1, btnAEvents[0].value)
+        assertEquals(UinputProtocol.DEVICE_GAMEPAD, btnAEvents[1].deviceType)
+
+        // Multi-touch slots are strictly capped at MAX_MT_SLOTS (0..9)
+        val manySlots = mutableMapOf<Int, Int>()
+        val pointers12 = (0 until 12).map { pid ->
+            TouchPointerSample(pointerId = pid + 100, normalizedX = 0.5f, normalizedY = 0.5f, pressure = 1.0f)
+        }
+        val multiEvents = UinputProtocol.translateTouchPacket(
+            TouchInputPacket(TouchAction.DOWN, 0, pointers12, eventTimeMs = 138L),
+            targetWidth = 1000,
+            targetHeight = 2000,
+            activeSlots = manySlots
+        )
+        assertEquals(UinputProtocol.MAX_MT_SLOTS, manySlots.size)
+        val emittedSlots = multiEvents.filter { it.code == UinputProtocol.ABS_MT_SLOT }.map { it.value }
+        assertEquals(10, emittedSlots.size)
+        assertTrue(emittedSlots.all { it in 0 until UinputProtocol.MAX_MT_SLOTS })
 
         val gamepadEvents = UinputProtocol.translateGamepadPacket(
             GamepadInputPacket(
@@ -237,33 +283,12 @@ class NodeRootAndSafetyTest {
     @Test
     fun uinputProtocolTranslatesAndroidKeyCodesToLinuxKeyCodes() {
         val expectedMappings = listOf(
-            29 to 30,   // KEYCODE_A -> KEY_A
-            51 to 17,   // KEYCODE_W -> KEY_W
-            47 to 31,   // KEYCODE_S -> KEY_S
-            32 to 32,   // KEYCODE_D -> KEY_D
-            54 to 44,   // KEYCODE_Z -> KEY_Z
-            7 to 11,    // KEYCODE_0 -> KEY_0
-            8 to 2,     // KEYCODE_1 -> KEY_1
-            16 to 10,   // KEYCODE_9 -> KEY_9
-            62 to 57,   // KEYCODE_SPACE -> KEY_SPACE
-            66 to 28,   // KEYCODE_ENTER -> KEY_ENTER
-            67 to 14,   // KEYCODE_DEL -> KEY_BACKSPACE
-            111 to 1,   // KEYCODE_ESCAPE -> KEY_ESC
-            61 to 15,   // KEYCODE_TAB -> KEY_TAB
-            59 to 42,   // KEYCODE_SHIFT_LEFT -> KEY_LEFTSHIFT
-            60 to 54,   // KEYCODE_SHIFT_RIGHT -> KEY_RIGHTSHIFT
-            113 to 29,  // KEYCODE_CTRL_LEFT -> KEY_LEFTCTRL
-            114 to 97,  // KEYCODE_CTRL_RIGHT -> KEY_RIGHTCTRL
-            57 to 56,   // KEYCODE_ALT_LEFT -> KEY_LEFTALT
-            58 to 100,  // KEYCODE_ALT_RIGHT -> KEY_RIGHTALT
-            19 to 103,  // KEYCODE_DPAD_UP -> KEY_UP
-            20 to 108,  // KEYCODE_DPAD_DOWN -> KEY_DOWN
-            21 to 105,  // KEYCODE_DPAD_LEFT -> KEY_LEFT
-            22 to 106,  // KEYCODE_DPAD_RIGHT -> KEY_RIGHT
-            23 to 28,   // KEYCODE_DPAD_CENTER -> KEY_ENTER
-            131 to 59,  // KEYCODE_F1 -> KEY_F1
-            142 to 88,  // KEYCODE_F12 -> KEY_F12
-            999 to 240  // unknown -> KEY_UNKNOWN
+            29 to 30, 51 to 17, 47 to 31, 32 to 32, 54 to 44,
+            7 to 11, 8 to 2, 16 to 10, 62 to 57, 66 to 28,
+            67 to 14, 111 to 1, 61 to 15, 59 to 42, 60 to 54,
+            113 to 29, 114 to 97, 57 to 56, 58 to 100,
+            19 to 103, 20 to 108, 21 to 105, 22 to 106, 23 to 28,
+            131 to 59, 142 to 88, 999 to 240
         )
         for ((androidCode, linuxCode) in expectedMappings) {
             assertEquals(
@@ -321,234 +346,210 @@ class NodeRootAndSafetyTest {
     }
 
     @Test
-    fun deviceControllerBlocksBlankingUntilStreamStableAndRestoresIdempotently() {
-        val executor = FakeRootExecutor()
-        val rootManager = RootManager(executor)
-        val restoreModel = SessionRestoreModel()
-        val displayController = DisplayController(rootManager, restoreModel)
-        val inputInjector = InputInjector(rootManager, restoreModel)
-        val backlightPath = DeviceController.BACKLIGHT_CANDIDATES.first()
-        val chargingPath = DeviceController.CHARGING_CANDIDATES.first()
+    fun inputInjectorPrefersNativeLibraryDirRecreatesTouchOnRotationAndFallsBackGracefully() {
+        val tempNativeDir = Files.createTempDirectory("slamzy-native-lib").toFile()
+        val tempFilesDir = Files.createTempDirectory("slamzy-files").toFile()
+        try {
+            val bundledSo = File(tempNativeDir, "libslamzy_uinput.so").apply { writeText("elf-stub") }
+            File(tempFilesDir, "slamzy_uinput").apply { writeText("legacy-stub") }
 
-        val deviceController = DeviceController(
-            rootManager = rootManager,
-            displayController = displayController,
-            inputInjector = inputInjector,
-            restoreModel = restoreModel,
-            fileExistsCheck = { path -> path == backlightPath || path == chargingPath || path == "/dev/uinput" },
-            fileReadCheck = { path ->
-                when (path) {
-                    backlightPath -> "180"
-                    chargingPath -> "1"
-                    else -> null
+            val executor = FakeRootExecutor()
+            val rootManager = RootManager(executor)
+            val restoreModel = SessionRestoreModel()
+            val fakeSink = FakeUinputSink()
+            var selectedHelperPath: String? = null
+
+            val injector = InputInjector(
+                rootManager = rootManager,
+                restoreModel = restoreModel,
+                runningAsRoot = true,
+                nativeLibDir = tempNativeDir,
+                appFilesDir = tempFilesDir,
+                sinkFactory = { path ->
+                    selectedHelperPath = path
+                    fakeSink
                 }
-            }
-        )
-
-        // 1. Blanking must be blocked before stream is stable
-        val blocked = deviceController.setScreenBlanked(blanked = true)
-        assertTrue("Blanking must fail when streamStable == false", blocked.isFailure)
-
-        // 2. Apply display scaling & charging modification
-        displayController.applyNegotiatedScaling(
-            DisplayNegotiationResult(
-                streamWidth = 1280,
-                streamHeight = 720,
-                targetFps = 60,
-                bitrateBps = 8_000_000,
-                codec = VideoCodec.H264,
-                applyNodeScaling = true,
-                nodeTargetWidth = 1280,
-                nodeTargetHeight = 720,
-                nodeTargetDensityDpi = 240
             )
-        )
-        assertTrue(deviceController.setChargingEnabled(false).isSuccess)
 
-        // 3. Once stream is stable, blanking succeeds via tee + stdin
-        deviceController.markStreamStable(true)
-        val allowed = deviceController.setScreenBlanked(blanked = true, dimLevel = 1)
-        assertTrue("Blanking must succeed once streamStable == true", allowed.isSuccess)
-        val teeWriteSpec = executor.executedSpecs.last()
-        assertEquals(listOf("tee", backlightPath), teeWriteSpec.argv)
-        assertEquals("1", teeWriteSpec.stdinInput)
+            assertEquals(bundledSo.absolutePath, injector.findHelperBinary())
+            assertTrue(injector.start(720, 1612))
+            assertEquals(bundledSo.absolutePath, selectedHelperPath)
+            assertTrue(fakeSink.opened)
+            assertTrue(injector.isActive())
+            assertFalse(injector.isUsingFallback())
+            assertTrue(restoreModel.uinputActive)
 
-        // 4. Restore executes in exact deterministic order (without uinputActive) and is idempotent
-        var projectionReleasedCount = 0
-        restoreModel.markMediaProjectionActive(true)
-        val steps = deviceController.executeIdempotentRestore {
-            projectionReleasedCount++
-            restoreModel.markMediaProjectionActive(false)
+            // Simulate touch + mid-session rotation to 1612x720
+            injector.injectTouch(
+                TouchInputPacket(
+                    action = TouchAction.DOWN,
+                    actionIndex = 0,
+                    pointers = listOf(TouchPointerSample(1, 0.5f, 0.5f, 1.0f)),
+                    eventTimeMs = 50L
+                )
+            )
+            fakeSink.writtenFrames.clear()
+            assertTrue(injector.updateDimensions(1612, 720))
+            assertEquals(1612 to 720, injector.currentTargetDimensions())
+            assertTrue(
+                "updateDimensions must emit CMD_RELEASE_ALL",
+                fakeSink.writtenFrames.any { it.contentEquals(UinputProtocol.encodeReleaseAll()) }
+            )
+            assertTrue(
+                "updateDimensions must recreate DEV_TOUCH with rotated dimensions",
+                fakeSink.writtenFrames.any {
+                    it.contentEquals(UinputProtocol.encodeCreateDevice(UinputProtocol.DEVICE_TOUCH, 1612, 720))
+                }
+            )
+
+            injector.destroyVirtualDevices()
+            assertFalse(injector.isActive())
+            assertTrue(fakeSink.closed)
+
+            // Verify fallback to InputEventFallback when /dev/uinput check fails
+            val failingUinputExec = FakeRootExecutor(failCommandsContaining = "/dev/uinput")
+            val touchInjected = mutableListOf<Pair<Int, Int>>()
+            val fallback = object : InputEventFallback {
+                override fun isAvailable(): Boolean = true
+                override fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int) {
+                    touchInjected.add(targetWidth to targetHeight)
+                }
+                override fun injectKey(packet: KeyInputPacket) = Unit
+            }
+            val fbInjector = InputInjector(
+                rootManager = RootManager(failingUinputExec),
+                restoreModel = SessionRestoreModel(),
+                nativeLibDir = tempNativeDir,
+                fallbackInjector = fallback
+            )
+            assertTrue(fbInjector.start(720, 1612))
+            assertTrue(fbInjector.isUsingFallback())
+            fbInjector.injectTouch(
+                TouchInputPacket(
+                    action = TouchAction.DOWN,
+                    actionIndex = 0,
+                    pointers = listOf(TouchPointerSample(0, 0.5f, 0.5f, 1.0f)),
+                    eventTimeMs = 100L
+                )
+            )
+            assertEquals(listOf(720 to 1612), touchInjected)
+        } finally {
+            tempNativeDir.deleteRecursively()
+            tempFilesDir.deleteRecursively()
         }
-        assertEquals(
-            listOf(
-                RestoreStep.RESTORE_DISPLAY_SIZE,
-                RestoreStep.RESTORE_DISPLAY_DENSITY,
-                RestoreStep.RESTORE_SCREEN_BLANK_AND_BRIGHTNESS,
-                RestoreStep.RESTORE_CHARGING,
-                RestoreStep.RELEASE_MEDIA_PROJECTION
-            ),
-            steps
-        )
-        assertEquals(1, projectionReleasedCount)
-        assertFalse(deviceController.streamStable)
-        assertFalse(restoreModel.isRestorePending())
-
-        // Second restore call is a no-op (idempotent)
-        val secondSteps = deviceController.executeIdempotentRestore { projectionReleasedCount++ }
-        assertTrue(secondSteps.isEmpty())
-        assertEquals(1, projectionReleasedCount)
     }
 
     @Test
-    fun deviceControllerRestoreIncludesReleaseAndDestroyWhenUinputActive() {
-        val executor = FakeRootExecutor(
-            wmSizeStdout = "Physical size: 1080x2400\nOverride size: 1080x2400",
-            wmDensityStdout = "Physical density: 420\nOverride density: 380"
-        )
+    fun deviceControllerUsesSurfaceControlPowerModeAndRestoresIdempotentlyWithoutWmSize() {
+        val executor = FakeRootExecutor()
         val rootManager = RootManager(executor)
         val restoreModel = SessionRestoreModel()
-        val displayController = DisplayController(rootManager, restoreModel)
         val inputInjector = InputInjector(rootManager, restoreModel)
-        val backlightPath = DeviceController.BACKLIGHT_CANDIDATES.first()
+        val powerStates = mutableListOf<Boolean>()
+        val powerController = object : DisplayPowerController {
+            override fun setDisplayPowerMode(blanked: Boolean): Result<Unit> {
+                powerStates.add(blanked)
+                return Result.success(Unit)
+            }
+        }
         val chargingPath = DeviceController.CHARGING_CANDIDATES.first()
 
         val deviceController = DeviceController(
             rootManager = rootManager,
-            displayController = displayController,
             inputInjector = inputInjector,
             restoreModel = restoreModel,
-            fileExistsCheck = { path -> path == backlightPath || path == chargingPath || path == "/dev/uinput" },
-            fileReadCheck = { path ->
-                when (path) {
-                    backlightPath -> "180"
-                    chargingPath -> "1"
-                    else -> null
-                }
-            }
+            displayPowerController = powerController,
+            fileExistsCheck = { path -> path == chargingPath || path == "/dev/uinput" },
+            fileReadCheck = { path -> if (path == chargingPath) "1" else null }
         )
 
-        displayController.applyNegotiatedScaling(
-            DisplayNegotiationResult(
-                streamWidth = 1280,
-                streamHeight = 720,
-                targetFps = 60,
-                bitrateBps = 8_000_000,
-                codec = VideoCodec.H264,
-                applyNodeScaling = true,
-                nodeTargetWidth = 1280,
-                nodeTargetHeight = 720,
-                nodeTargetDensityDpi = 240
-            )
-        )
-        deviceController.setChargingEnabled(false)
+        // 1. Blanking must be blocked before stream is stable
+        assertTrue(deviceController.setScreenBlanked(blanked = true).isFailure)
+        assertTrue(powerStates.isEmpty())
+
+        // 2. Disable charging
+        assertTrue(deviceController.setChargingEnabled(false).isSuccess)
+
+        // 3. Once stream is stable, blanking succeeds via SurfaceControlDisplayPowerController
         deviceController.markStreamStable(true)
-        deviceController.setScreenBlanked(blanked = true, dimLevel = 1)
-        restoreModel.markUinputActive(true)
-        restoreModel.markMediaProjectionActive(true)
+        assertTrue(deviceController.setScreenBlanked(blanked = true).isSuccess)
+        assertEquals(listOf(true), powerStates)
 
+        // 4. Restore executes in exact deterministic order without any wm commands and is idempotent
+        var capturerReleasedCount = 0
+        restoreModel.markUinputActive(true)
+        restoreModel.markCapturerActive(true)
         val steps = deviceController.executeIdempotentRestore {
-            restoreModel.markMediaProjectionActive(false)
+            capturerReleasedCount++
+            restoreModel.markCapturerActive(false)
         }
         assertEquals(
             listOf(
                 RestoreStep.RELEASE_INPUTS,
                 RestoreStep.DESTROY_UINPUT,
-                RestoreStep.RESTORE_DISPLAY_SIZE,
-                RestoreStep.RESTORE_DISPLAY_DENSITY,
                 RestoreStep.RESTORE_SCREEN_BLANK_AND_BRIGHTNESS,
                 RestoreStep.RESTORE_CHARGING,
-                RestoreStep.RELEASE_MEDIA_PROJECTION
+                RestoreStep.RELEASE_CAPTURER
             ),
             steps
         )
+        assertEquals(1, capturerReleasedCount)
+        assertEquals(listOf(true, false), powerStates)
+        assertFalse(deviceController.streamStable)
         assertFalse(restoreModel.isRestorePending())
-        // Verify original override density (380) was captured via wm density and restored
-        assertTrue(executor.executedSpecs.any { it.argv == listOf("wm", "density") })
-        assertTrue(executor.executedSpecs.any { it.argv == listOf("wm", "density", "380") })
+        assertTrue(
+            "Node must never invoke wm size or wm density",
+            executor.executedSpecs.none { spec -> spec.argv.firstOrNull() == "wm" }
+        )
+
+        // Second restore is an idempotent no-op
+        val secondSteps = deviceController.executeIdempotentRestore { capturerReleasedCount++ }
+        assertTrue(secondSteps.isEmpty())
+        assertEquals(1, capturerReleasedCount)
     }
 
     @Test
-    fun deviceControllerDoesNotMarkRestoreCompletedWhenStepFails() {
-        val executor = FakeRootExecutor(failCommandsContaining = "wm density reset")
+    fun deviceControllerFallsBackToBacklightSysfsAndKeepsRestorePendingOnFailure() {
+        val executor = FakeRootExecutor(failCommandsContaining = "tee /sys/class/power_supply")
         val rootManager = RootManager(executor)
         val restoreModel = SessionRestoreModel()
-        val displayController = DisplayController(rootManager, restoreModel)
         val inputInjector = InputInjector(rootManager, restoreModel)
+        val failingPower = object : DisplayPowerController {
+            override fun setDisplayPowerMode(blanked: Boolean): Result<Unit> =
+                Result.failure(UnsupportedOperationException("SurfaceControl unavailable"))
+        }
+        val backlightPath = DeviceController.BACKLIGHT_CANDIDATES.first()
+
         val deviceController = DeviceController(
             rootManager = rootManager,
-            displayController = displayController,
             inputInjector = inputInjector,
             restoreModel = restoreModel,
+            displayPowerController = failingPower,
+            fileExistsCheck = { path -> path == backlightPath },
+            fileReadCheck = { path -> if (path == backlightPath) "180" else null }
+        )
+
+        deviceController.markStreamStable(true)
+        assertTrue(deviceController.setScreenBlanked(blanked = true, dimLevel = 0).isSuccess)
+        val writeSpec = executor.executedSpecs.last()
+        assertEquals(listOf("tee", backlightPath), writeSpec.argv)
+        assertEquals("0", writeSpec.stdinInput)
+
+        // Charging fallback uses dumpsys battery unplug; force failure on reset
+        val failResetExec = FakeRootExecutor(failCommandsContaining = "dumpsys battery reset")
+        val failController = DeviceController(
+            rootManager = RootManager(failResetExec),
+            inputInjector = inputInjector,
+            restoreModel = restoreModel,
+            displayPowerController = failingPower,
             fileExistsCheck = { false }
         )
-
-        // Probe must not falsely report backlight/charging when parent ls output has no matching files
-        val caps = deviceController.probeCapabilities()
-        assertEquals(null, caps.backlightPath)
-        assertEquals(null, caps.chargingControlPath)
-
-        displayController.applyNegotiatedScaling(
-            DisplayNegotiationResult(
-                streamWidth = 1280,
-                streamHeight = 720,
-                targetFps = 60,
-                bitrateBps = 8_000_000,
-                codec = VideoCodec.H264,
-                applyNodeScaling = true,
-                nodeTargetWidth = 1280,
-                nodeTargetHeight = 720,
-                nodeTargetDensityDpi = 240
-            )
-        )
-        deviceController.executeIdempotentRestore()
+        assertTrue(failController.setChargingEnabled(false).isSuccess)
+        failController.executeIdempotentRestore()
         assertTrue(
-            "Restore must remain pending when RESTORE_DISPLAY_DENSITY fails",
+            "Restore must remain pending when RESTORE_CHARGING fails",
             restoreModel.isRestorePending()
         )
-    }
-
-    @Test
-    fun projectionSessionGuardEnforcesForegroundFreshConsentNoReuseAndOnStop() {
-        val restoreModel = SessionRestoreModel()
-        val guard = ProjectionSessionGuard(restoreModel)
-
-        // Cannot begin session before startForeground(FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        assertTrue(guard.beginSession("token-1").isFailure)
-
-        guard.markForegroundStarted()
-        var releasedCount = 0
-        var systemStopCount = 0
-
-        assertTrue(
-            guard.beginSession(
-                consentTokenId = "token-1",
-                onRelease = { releasedCount++ },
-                onSystemStop = { systemStopCount++ }
-            ).isSuccess
-        )
-
-        // Cannot create VirtualDisplay before MediaProjection.Callback is registered
-        assertTrue(guard.markVirtualDisplayCreated().isFailure)
-        guard.markCallbackRegistered()
-        assertTrue(guard.markVirtualDisplayCreated().isSuccess)
-
-        // System invokes MediaProjection.Callback.onStop()
-        guard.onProjectionStoppedBySystem()
-        assertEquals(ProjectionState.RELEASED, guard.state)
-        assertEquals(1, releasedCount)
-        assertEquals(1, systemStopCount)
-
-        // Reusing the same consent token for a new session must fail
-        guard.resetForNextConsent()
-        guard.markForegroundStarted()
-        val reuseAttempt = guard.beginSession("token-1")
-        assertTrue("Reusing consent token must be rejected", reuseAttempt.isFailure)
-        assertTrue(reuseAttempt.exceptionOrNull() is SecurityException)
-
-        // A brand-new consent token succeeds
-        assertTrue(guard.beginSession("token-2").isSuccess)
-        assertEquals(2, guard.consumedTokenCount())
     }
 
     @Test
@@ -559,12 +560,11 @@ class NodeRootAndSafetyTest {
             override fun verifyRealUid0(): Pair<Boolean, String> = false to "uid=2000(shell)"
             override fun checkUinputAccess(): Boolean = true
             override fun findUinputHelperPath(): String? = null
-            override fun checkDisplayControl(): Boolean = true
             override fun checkBacklightSysfs(): Boolean = false
             override fun checkChargingSysfs(): Boolean = false
             override fun hasNotificationsPermission(): Boolean = true
             override fun hasRecordAudioPermission(): Boolean = false
-            override fun hasOverlayPermission(): Boolean = false
+            override fun probeEncodersSummary(): String = "H265: c2.mtk.hevc.encoder (1920x1080, maxFps=60)"
         }
 
         val report = NodeOnboardingChecker(probe).runChecks()
@@ -572,13 +572,12 @@ class NodeRootAndSafetyTest {
         assertFalse(report.realUid0RootVerified)
         assertTrue(report.uinputDeviceAccessible)
         assertFalse(report.uinputHelperBinaryPresent)
-        assertTrue(report.displayControlSupported)
         assertFalse(report.backlightControlSupported)
         assertFalse(report.chargingControlSupported)
         assertTrue(report.notificationsGranted)
         assertFalse(report.recordAudioGranted)
-        assertFalse(report.overlayGranted)
-        assertTrue(report.canStartProjectionSession)
+        assertFalse(report.headlessNodeReady)
         assertFalse(report.fullRootInputReady)
+        assertTrue(report.toSummaryText().contains("c2.mtk.hevc.encoder"))
     }
 }

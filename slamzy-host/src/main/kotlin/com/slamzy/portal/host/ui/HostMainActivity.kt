@@ -1,26 +1,19 @@
 package com.slamzy.portal.host.ui
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.view.View
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.RadioButton
-import android.widget.RadioGroup
-import android.widget.Spinner
-import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.slamzy.portal.core.display.CaptureMode
+import com.slamzy.portal.core.display.CodecPreference
 import com.slamzy.portal.core.display.DisplayProfile
-import com.slamzy.portal.core.display.StreamQualityPreset
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.security.SessionAuth
 import com.slamzy.portal.core.transport.TransportMode
 import com.slamzy.portal.core.transport.WiFiGamingNotice
 import com.slamzy.portal.host.R
+import com.slamzy.portal.host.databinding.ActivityHostMainBinding
 import com.slamzy.portal.host.display.DisplayProfiler
 import com.slamzy.portal.host.transport.ActiveSessionConfig
 import com.slamzy.portal.host.transport.HostTransportOrchestrator
@@ -31,48 +24,35 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class HostMainActivity : AppCompatActivity() {
 
+    private lateinit var binding: ActivityHostMainBinding
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var connectJob: Job? = null
 
     private lateinit var orchestrator: HostTransportOrchestrator
     private lateinit var displayProfile: DisplayProfile
-
-    private lateinit var tvDisplayProfile: TextView
-    private lateinit var rgTransportMode: RadioGroup
-    private lateinit var rbAutoUsb: RadioButton
-    private lateinit var rbUsbAoa: RadioButton
-    private lateinit var rbUsbEthernet: RadioButton
-    private lateinit var rbUsbAdb: RadioButton
-    private lateinit var rbWifiFallback: RadioButton
-    private lateinit var tvWifiWarningBanner: TextView
-    private lateinit var spinnerQualityPreset: Spinner
-    private lateinit var cbEnableAudio: CheckBox
-    private lateinit var cbPreferH265: CheckBox
-    private lateinit var cbNodeScaling: CheckBox
-    private lateinit var cbFloatingHud: CheckBox
-    private lateinit var etPairingSecret: EditText
-    private lateinit var btnGrantOverlay: Button
-    private lateinit var tvConnectionStatus: TextView
-    private lateinit var tvHostLog: TextView
-    private lateinit var btnConnectStart: Button
-    private lateinit var btnDisconnect: Button
+    private var logsExpanded = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_host_main)
+        binding = ActivityHostMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
 
         orchestrator = HostSessionBridge.getOrCreateOrchestrator(this)
-        bindViews()
         HostSessionBridge.logListener = { msg -> runOnUiThread { appendHostLog(msg) } }
-        etPairingSecret.setText(HostSessionBridge.pairingSecret)
-        setupQualitySpinner()
+        HostSessionBridge.recentLogs().forEach { appendHostLog(it) }
+
+        binding.etPairingSecret.setText(HostSessionBridge.pairingSecret)
+        binding.etManualWifiIp.setText(HostSessionBridge.manualWifiIp)
+
         refreshDisplayProfile()
+        setupSettingsUi()
         setupTransportRadioListener()
         setupButtons()
-        updateOverlayButtonVisibility()
         handleUsbIntent(intent)
     }
 
@@ -84,11 +64,11 @@ class HostMainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        updateOverlayButtonVisibility()
+        refreshDisplayProfile()
         val hasActiveSession = orchestrator.activeChannel?.isConnected == true
         if (!hasActiveSession && connectJob?.isActive != true) {
-            btnConnectStart.isEnabled = true
-            btnDisconnect.isEnabled = false
+            binding.btnConnectStart.isEnabled = true
+            binding.btnDisconnect.isEnabled = false
         }
     }
 
@@ -98,84 +78,142 @@ class HostMainActivity : AppCompatActivity() {
         uiScope.cancel()
     }
 
-    private fun bindViews() {
-        tvDisplayProfile = findViewById(R.id.tvDisplayProfile)
-        rgTransportMode = findViewById(R.id.rgTransportMode)
-        rbAutoUsb = findViewById(R.id.rbAutoUsb)
-        rbUsbAoa = findViewById(R.id.rbUsbAoa)
-        rbUsbEthernet = findViewById(R.id.rbUsbEthernet)
-        rbUsbAdb = findViewById(R.id.rbUsbAdb)
-        rbWifiFallback = findViewById(R.id.rbWifiFallback)
-        tvWifiWarningBanner = findViewById(R.id.tvWifiWarningBanner)
-        spinnerQualityPreset = findViewById(R.id.spinnerQualityPreset)
-        cbEnableAudio = findViewById(R.id.cbEnableAudio)
-        cbPreferH265 = findViewById(R.id.cbPreferH265)
-        cbNodeScaling = findViewById(R.id.cbNodeScaling)
-        cbFloatingHud = findViewById(R.id.cbFloatingHud)
-        etPairingSecret = findViewById(R.id.etPairingSecret)
-        btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
-        tvConnectionStatus = findViewById(R.id.tvConnectionStatus)
-        tvHostLog = findViewById(R.id.tvHostLog)
-        btnConnectStart = findViewById(R.id.btnConnectStart)
-        btnDisconnect = findViewById(R.id.btnDisconnect)
-    }
-
-    private fun setupQualitySpinner() {
-        val labels = StreamQualityPreset.values().map { preset ->
-            "${preset.name}: ${preset.maxWidth}x${preset.maxHeight} @ ${preset.targetFps} FPS (${preset.targetBitrateBps / 1_000_000} Mbps)"
-        }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
-        spinnerQualityPreset.adapter = adapter
-        spinnerQualityPreset.setSelection(1) // Default FHD_60
-    }
-
     private fun refreshDisplayProfile() {
         displayProfile = DisplayProfiler(this).profile()
-        val codecsText = displayProfile.supportedCodecs.joinToString(", ") { it.name }
-        tvDisplayProfile.text =
-            "Resolution: ${displayProfile.widthPx}x${displayProfile.heightPx} (${displayProfile.densityDpi} dpi)\n" +
-                "Max Refresh: ${displayProfile.refreshRateHz} Hz\n" +
-                "Decoders: $codecsText (max ${displayProfile.maxDecodeWidth}x${displayProfile.maxDecodeHeight} @ ${displayProfile.maxDecodeFps} FPS)"
+        val codecLines = displayProfile.supportedCodecs.joinToString(" · ") { codec ->
+            val range = displayProfile.decoderCapabilitiesFor(codec)
+            val fps720 = range.maxFpsFor(1280, 720)
+            val fps1080 = range.maxFpsFor(1920, 1080)
+            "${codec.name}: up to ${range.maxWidth}x${range.maxHeight} (720p@${fps720}fps / 1080p@${fps1080}fps)"
+        }
+        binding.tvDisplayProfile.text =
+            "Panel: ${displayProfile.widthPx}x${displayProfile.heightPx} (${displayProfile.densityDpi} dpi)\n" +
+                "Max Host Refresh Rate: ${displayProfile.maxRefreshRateHz} Hz (probed dynamically, uncapped)\n" +
+                "HW Decoders: $codecLines"
+
+        val maxSliderFps = max(displayProfile.maxRefreshRateHz, 165).toFloat()
+        binding.sliderTargetFps.valueFrom = 30f
+        binding.sliderTargetFps.valueTo = maxSliderFps
+        if (binding.swAutoFps.isChecked) {
+            binding.sliderTargetFps.value = displayProfile.maxRefreshRateHz.toFloat()
+                .coerceIn(30f, maxSliderFps)
+        } else {
+            binding.sliderTargetFps.value = binding.sliderTargetFps.value
+                .coerceIn(30f, maxSliderFps)
+                .roundToInt()
+                .toFloat()
+        }
+        updateFpsText()
+    }
+
+    private fun setupSettingsUi() {
+        val current = HostSessionBridge.currentSettings
+        when {
+            current.maxShortEdgePx == 1080 -> binding.chipScale1080p.isChecked = true
+            current.maxShortEdgePx == 720 -> binding.chipScale720p.isChecked = true
+            current.resolutionScale <= 0.55f -> binding.chipScale50.isChecked = true
+            current.resolutionScale <= 0.80f -> binding.chipScale75.isChecked = true
+            else -> binding.chipScaleNative.isChecked = true
+        }
+
+        val autoFps = current.fpsLimit <= 0
+        binding.swAutoFps.isChecked = autoFps
+        binding.sliderTargetFps.isEnabled = !autoFps
+        if (!autoFps) {
+            binding.sliderTargetFps.value = current.fpsLimit.toFloat()
+                .coerceIn(binding.sliderTargetFps.valueFrom, binding.sliderTargetFps.valueTo)
+        }
+        updateFpsText()
+
+        binding.swAutoFps.setOnCheckedChangeListener { _, isChecked ->
+            binding.sliderTargetFps.isEnabled = !isChecked
+            updateFpsText()
+        }
+        binding.sliderTargetFps.addOnChangeListener { _, _, _ -> updateFpsText() }
+
+        when (current.codecPreference) {
+            CodecPreference.AUTO -> binding.chipCodecAuto.isChecked = true
+            CodecPreference.H265 -> binding.chipCodecH265.isChecked = true
+            CodecPreference.H264 -> binding.chipCodecH264.isChecked = true
+        }
+
+        val autoBitrate = current.bitrateBps <= 0
+        binding.swAutoBitrate.isChecked = autoBitrate
+        binding.sliderBitrateMbps.isEnabled = !autoBitrate
+        if (!autoBitrate) {
+            binding.sliderBitrateMbps.value = (current.bitrateBps / 1_000_000f)
+                .roundToInt()
+                .coerceIn(2, 50)
+                .toFloat()
+        }
+        updateBitrateText()
+
+        binding.swAutoBitrate.setOnCheckedChangeListener { _, isChecked ->
+            binding.sliderBitrateMbps.isEnabled = !isChecked
+            updateBitrateText()
+        }
+        binding.sliderBitrateMbps.addOnChangeListener { _, _, _ -> updateBitrateText() }
+
+        if (current.captureMode == CaptureMode.VIRTUAL_DISPLAY) {
+            binding.chipCaptureVirtual.isChecked = true
+        } else {
+            binding.chipCaptureMirror.isChecked = true
+        }
+        binding.swEnableAudio.isChecked = current.audioEnabled
+        binding.swBlankNodeScreen.isChecked = current.blankNodeScreen
+        binding.swDisableCharging.isChecked = current.disableNodeCharging
+    }
+
+    private fun updateFpsText() {
+        binding.tvTargetFpsValue.text = if (binding.swAutoFps.isChecked) {
+            "Auto Max: negotiates up to ${displayProfile.maxRefreshRateHz} Hz (Host) & Node encoder limit"
+        } else {
+            "Custom Target FPS: ${binding.sliderTargetFps.value.roundToInt()} FPS"
+        }
+    }
+
+    private fun updateBitrateText() {
+        binding.tvBitrateValue.text = if (binding.swAutoBitrate.isChecked) {
+            "Auto Bitrate: dynamically scaled from resolution, FPS & codec"
+        } else {
+            "Custom Bitrate: ${binding.sliderBitrateMbps.value.roundToInt()} Mbps"
+        }
     }
 
     private fun setupTransportRadioListener() {
-        rgTransportMode.setOnCheckedChangeListener { _, checkedId ->
+        binding.rgTransportMode.setOnCheckedChangeListener { _, checkedId ->
             if (checkedId == R.id.rbWifiFallback) {
                 val event = orchestrator.notifyWifiSelectedByUser()
-                tvWifiWarningBanner.text = "${WiFiGamingNotice.TITLE}: ${WiFiGamingNotice.MESSAGE}"
-                tvWifiWarningBanner.visibility = View.VISIBLE
+                binding.tvWifiWarningBanner.text = "${WiFiGamingNotice.TITLE}\n${WiFiGamingNotice.MESSAGE}"
+                binding.cardWifiWarningBanner.visibility = View.VISIBLE
+                binding.tilManualWifiIp.visibility = View.VISIBLE
                 WifiNoticeDialogHelper.showNoticeDialog(
                     activity = this,
                     event = event,
-                    onSwitchToUsb = { rbAutoUsb.isChecked = true },
-                    onProceedWifi = { /* User explicitly acknowledged Wi-Fi fallback notice */ }
+                    onSwitchToUsb = { binding.rbAutoUsb.isChecked = true },
+                    onProceedWifi = { /* Persistent banner remains visible; user acknowledged notice */ }
                 )
             } else {
-                tvWifiWarningBanner.visibility = View.GONE
+                binding.cardWifiWarningBanner.visibility = View.GONE
+                binding.tilManualWifiIp.visibility = View.GONE
             }
         }
     }
 
     private fun setupButtons() {
-        cbFloatingHud.setOnCheckedChangeListener { _, _ ->
-            updateOverlayButtonVisibility()
-        }
-
-        btnGrantOverlay.setOnClickListener {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
+        binding.btnToggleLogs.setOnClickListener {
+            logsExpanded = !logsExpanded
+            binding.tvHostLog.visibility = if (logsExpanded) View.VISIBLE else View.GONE
+            binding.btnToggleLogs.setText(
+                if (logsExpanded) R.string.btn_hide_logs else R.string.btn_toggle_logs
             )
-            startActivity(intent)
         }
 
-        btnConnectStart.setOnClickListener {
+        binding.btnConnectStart.setOnClickListener {
             startConnectionFlow()
         }
 
-        btnDisconnect.setOnClickListener {
+        binding.btnDisconnect.setOnClickListener {
             connectJob?.cancel()
             uiScope.launch {
                 orchestrator.disconnectGracefully("User clicked Disconnect")
@@ -184,42 +222,75 @@ class HostMainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateOverlayButtonVisibility() {
-        val needsOverlayPerm = cbFloatingHud.isChecked && !Settings.canDrawOverlays(this)
-        btnGrantOverlay.visibility = if (needsOverlayPerm) View.VISIBLE else View.GONE
-    }
-
     private fun handleUsbIntent(intent: Intent?) {
         if (intent?.action == "android.hardware.usb.action.USB_DEVICE_ATTACHED") {
-            tvConnectionStatus.text = "USB-C device attached — ready for primary USB-C connection."
-            if (rbWifiFallback.isChecked) {
-                rbAutoUsb.isChecked = true
+            binding.tvConnectionStatus.text = "USB-C device attached — ready for primary USB-C connection."
+            if (binding.rbWifiFallback.isChecked) {
+                binding.rbAutoUsb.isChecked = true
             }
         }
     }
 
-    private fun selectedExplicitMode(): TransportMode? = when (rgTransportMode.checkedRadioButtonId) {
+    private fun selectedExplicitMode(): TransportMode? = when (binding.rgTransportMode.checkedRadioButtonId) {
         R.id.rbUsbAoa -> TransportMode.USB_AOA
         R.id.rbUsbEthernet -> TransportMode.USB_ETHERNET
         R.id.rbUsbAdb -> TransportMode.USB_ADB
         R.id.rbWifiFallback -> TransportMode.WIFI_NSD
-        else -> null // Auto USB-C Primary
+        else -> null
+    }
+
+    private fun collectStreamSettings(): StreamSettings {
+        val (scale, maxShort) = when (binding.cgResolutionScale.checkedChipId) {
+            R.id.chipScale75 -> 0.75f to 0
+            R.id.chipScale50 -> 0.50f to 0
+            R.id.chipScale1080p -> 1.0f to 1080
+            R.id.chipScale720p -> 1.0f to 720
+            else -> 1.0f to 0
+        }
+        val fpsLimit = if (binding.swAutoFps.isChecked) 0 else binding.sliderTargetFps.value.roundToInt()
+        val codecPref = when (binding.cgCodec.checkedChipId) {
+            R.id.chipCodecH265 -> CodecPreference.H265
+            R.id.chipCodecH264 -> CodecPreference.H264
+            else -> CodecPreference.AUTO
+        }
+        val bitrateBps = if (binding.swAutoBitrate.isChecked) {
+            0
+        } else {
+            binding.sliderBitrateMbps.value.roundToInt() * 1_000_000
+        }
+        val captureMode = if (binding.cgCaptureMode.checkedChipId == R.id.chipCaptureVirtual) {
+            CaptureMode.VIRTUAL_DISPLAY
+        } else {
+            CaptureMode.MIRROR
+        }
+
+        return StreamSettings(
+            resolutionScale = scale,
+            maxShortEdgePx = maxShort,
+            fpsLimit = fpsLimit,
+            codecPreference = codecPref,
+            bitrateBps = bitrateBps,
+            audioEnabled = binding.swEnableAudio.isChecked,
+            blankNodeScreen = binding.swBlankNodeScreen.isChecked,
+            disableNodeCharging = binding.swDisableCharging.isChecked,
+            captureMode = captureMode
+        )
     }
 
     private fun startConnectionFlow() {
         if (connectJob?.isActive == true) return
-        val secretInput = etPairingSecret.text?.toString()?.trim().orEmpty()
+        val secretInput = binding.etPairingSecret.text?.toString()?.trim().orEmpty()
             .ifEmpty { SessionAuth.DEFAULT_USB_PAIRING_TOKEN }
+        HostSessionBridge.manualWifiIp = binding.etManualWifiIp.text?.toString()?.trim().orEmpty()
         orchestrator = HostSessionBridge.getOrCreateOrchestrator(this, secretInput)
 
         val explicitMode = selectedExplicitMode()
-        val preset = StreamQualityPreset.values()[
-            spinnerQualityPreset.selectedItemPosition.coerceIn(0, StreamQualityPreset.values().lastIndex)
-        ]
+        val streamSettings = collectStreamSettings()
+        HostSessionBridge.currentSettings = streamSettings
 
-        btnConnectStart.isEnabled = false
-        btnDisconnect.isEnabled = true
-        tvConnectionStatus.text = if (explicitMode == null) {
+        binding.btnConnectStart.isEnabled = false
+        binding.btnDisconnect.isEnabled = true
+        binding.tvConnectionStatus.text = if (explicitMode == null) {
             "Discovering USB-C primary transport (AOA > ECM/RNDIS > ADB)…"
         } else {
             "Connecting via ${explicitMode.displayLabel}…"
@@ -234,7 +305,7 @@ class HostMainActivity : AppCompatActivity() {
                         WifiNoticeDialogHelper.confirmWifiUsage(
                             activity = this@HostMainActivity,
                             event = event,
-                            onSwitchToUsb = { rbAutoUsb.isChecked = true }
+                            onSwitchToUsb = { binding.rbAutoUsb.isChecked = true }
                         )
                     }
                 )
@@ -245,33 +316,29 @@ class HostMainActivity : AppCompatActivity() {
                         return@launch
                     }
                     is TransportSelectionOutcome.Connected -> {
-                        tvConnectionStatus.text =
+                        binding.tvConnectionStatus.text =
                             "Connected on ${outcome.mode.displayLabel}. Authenticating HMAC session…"
                         appendHostLog("Connected on ${outcome.mode.displayLabel}; starting handshake...")
+
                         val config = ActiveSessionConfig(
                             displayProfile = displayProfile,
                             hostDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                            audioEnabled = cbEnableAudio.isChecked,
-                            preferH265 = cbPreferH265.isChecked,
-                            targetBitrateBps = preset.targetBitrateBps,
-                            requestedPreset = preset,
-                            allowNodeScaling = cbNodeScaling.isChecked
+                            streamSettings = streamSettings
                         )
                         val negotiated = orchestrator.performHandshake(
                             channel = outcome.channel,
                             config = config,
                             onProgress = { step ->
                                 runOnUiThread {
-                                    tvConnectionStatus.text = step
+                                    binding.tvConnectionStatus.text = step
                                     appendHostLog(step)
                                 }
                             }
                         )
                         HostSessionBridge.activeConfig = config
                         HostSessionBridge.negotiationResult = negotiated
-                        HostSessionBridge.floatingHudEnabled = cbFloatingHud.isChecked
 
-                        tvConnectionStatus.text =
+                        binding.tvConnectionStatus.text =
                             "Streaming ${negotiated.streamWidth}x${negotiated.streamHeight} @ ${negotiated.targetFps} FPS (${negotiated.codec.name})"
                         startActivity(Intent(this@HostMainActivity, HostStreamActivity::class.java))
                     }
@@ -285,14 +352,14 @@ class HostMainActivity : AppCompatActivity() {
     }
 
     private fun appendHostLog(message: String) {
-        val current = tvHostLog.text?.toString().orEmpty()
-        val lines = (current.lines().filter { it.isNotBlank() } + message).takeLast(14)
-        tvHostLog.text = lines.joinToString("\n")
+        val current = binding.tvHostLog.text?.toString().orEmpty()
+        val lines = (current.lines().filter { it.isNotBlank() } + message).takeLast(20)
+        binding.tvHostLog.text = lines.joinToString("\n")
     }
 
     private fun setUiIdleState(message: String) {
-        btnConnectStart.isEnabled = true
-        btnDisconnect.isEnabled = false
-        tvConnectionStatus.text = message
+        binding.btnConnectStart.isEnabled = true
+        binding.btnDisconnect.isEnabled = false
+        binding.tvConnectionStatus.text = message
     }
 }

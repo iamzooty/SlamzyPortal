@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0B1220"
+    android:background="@color/slamzy_bg"
     android:fillViewport="true">
 
     <LinearLayout
@@ -11,248 +12,540 @@
         android:orientation="vertical"
         android:padding="16dp">
 
-        <TextView
-            android:id="@+id/tvAppTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/app_name"
-            android:textColor="#F8FAFC"
-            android:textSize="22sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/tvRoleSubtitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="@string/host_role_subtitle"
-            android:textColor="#94A3B8"
-            android:textSize="13sp" />
-
         <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tvAppTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/app_name"
+                    android:textColor="@color/slamzy_on_surface"
+                    android:textSize="22sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvRoleSubtitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="@string/host_role_subtitle"
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Card 1: Host Display & Hardware Decoder Profile -->
+        <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:background="#1E293B"
-            android:orientation="vertical"
-            android:padding="12dp">
+            app:cardBackgroundColor="@color/slamzy_surface"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/slamzy_outline"
+            app:strokeWidth="1dp">
 
-            <TextView
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/display_profile_header"
-                android:textColor="#38BDF8"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="14dp">
 
-            <TextView
-                android:id="@+id/tvDisplayProfile"
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/display_profile_header"
+                    android:textColor="@color/slamzy_secondary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvDisplayProfile"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="2dp"
+                    android:textColor="@color/slamzy_on_surface"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Card 2: Virtual / Mirror Capture Decoupling Explainer -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            app:cardBackgroundColor="@color/slamzy_surface_elevated"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/slamzy_secondary"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:textColor="#E2E8F0"
-                android:textSize="13sp" />
-        </LinearLayout>
+                android:orientation="vertical"
+                android:padding="12dp">
 
-        <LinearLayout
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/decoupling_title"
+                    android:textColor="@color/slamzy_secondary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvDecouplingExplainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="@string/decoupling_body"
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Card 3: Transport Selection (USB-C Primary) -->
+        <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#1E293B"
-            android:orientation="vertical"
-            android:padding="12dp">
+            app:cardBackgroundColor="@color/slamzy_surface"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/slamzy_outline"
+            app:strokeWidth="1dp">
 
-            <TextView
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/transport_header"
-                android:textColor="#22C55E"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="14dp">
 
-            <RadioGroup
-                android:id="@+id/rgTransportMode"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp">
-
-                <RadioButton
-                    android:id="@+id/rbAutoUsb"
+                <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:text="@string/transport_header"
+                    android:textColor="@color/slamzy_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <RadioGroup
+                    android:id="@+id/rgTransportMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp">
+
+                    <RadioButton
+                        android:id="@+id/rbAutoUsb"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="@string/transport_auto_usb"
+                        android:textColor="@color/slamzy_on_surface" />
+
+                    <RadioButton
+                        android:id="@+id/rbUsbAoa"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/transport_usb_aoa"
+                        android:textColor="@color/slamzy_on_surface" />
+
+                    <RadioButton
+                        android:id="@+id/rbUsbEthernet"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/transport_usb_ethernet"
+                        android:textColor="@color/slamzy_on_surface" />
+
+                    <RadioButton
+                        android:id="@+id/rbUsbAdb"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/transport_usb_adb"
+                        android:textColor="@color/slamzy_on_surface" />
+
+                    <RadioButton
+                        android:id="@+id/rbWifiFallback"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/transport_wifi_fallback"
+                        android:textColor="@color/slamzy_warning_border" />
+                </RadioGroup>
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/tilManualWifiIp"
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="@string/wifi_manual_ip_hint"
+                    android:visibility="gone">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/etManualWifiIp"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="text"
+                        android:singleLine="true"
+                        android:textColor="@color/slamzy_on_surface"
+                        android:textSize="13sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardWifiWarningBanner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:visibility="gone"
+                    app:cardBackgroundColor="@color/slamzy_warning_bg"
+                    app:cardCornerRadius="12dp"
+                    app:strokeColor="@color/slamzy_warning_border"
+                    app:strokeWidth="1dp">
+
+                    <TextView
+                        android:id="@+id/tvWifiWarningBanner"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:padding="10dp"
+                        android:textColor="@color/slamzy_warning_text"
+                        android:textSize="12sp" />
+                </com.google.android.material.card.MaterialCardView>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Card 4: Remote Node Stream Settings -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            app:cardBackgroundColor="@color/slamzy_surface"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/slamzy_outline"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/settings_header"
+                    android:textColor="@color/slamzy_secondary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/settings_resolution_label"
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/cgResolutionScale"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    app:chipSpacingHorizontal="6dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipScaleNative"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="@string/scale_native" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipScale75"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/scale_75" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipScale50"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/scale_50" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipScale1080p"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/scale_1080p" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipScale720p"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/scale_720p" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <!-- Target FPS -->
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swAutoFps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
                     android:checked="true"
-                    android:text="@string/transport_auto_usb"
-                    android:textColor="#F8FAFC" />
+                    android:text="@string/settings_fps_auto"
+                    android:textColor="@color/slamzy_on_surface" />
 
-                <RadioButton
-                    android:id="@+id/rbUsbAoa"
+                <TextView
+                    android:id="@+id/tvTargetFpsValue"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="@string/transport_usb_aoa"
-                    android:textColor="#E2E8F0" />
+                    android:textColor="@color/slamzy_secondary"
+                    android:textSize="12sp" />
 
-                <RadioButton
-                    android:id="@+id/rbUsbEthernet"
+                <com.google.android.material.slider.Slider
+                    android:id="@+id/sliderTargetFps"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="@string/transport_usb_ethernet"
-                    android:textColor="#E2E8F0" />
+                    android:enabled="false"
+                    android:stepSize="1"
+                    android:value="144"
+                    android:valueFrom="30"
+                    android:valueTo="165" />
 
-                <RadioButton
-                    android:id="@+id/rbUsbAdb"
+                <!-- Codec -->
+                <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="@string/transport_usb_adb"
-                    android:textColor="#E2E8F0" />
+                    android:layout_marginTop="6dp"
+                    android:text="@string/settings_codec_label"
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="12sp" />
 
-                <RadioButton
-                    android:id="@+id/rbWifiFallback"
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/cgCodec"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="@string/transport_wifi_fallback"
-                    android:textColor="#FBBF24" />
-            </RadioGroup>
+                    android:layout_marginTop="4dp"
+                    app:chipSpacingHorizontal="6dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
 
-            <TextView
-                android:id="@+id/tvWifiWarningBanner"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="#78350F"
-                android:padding="8dp"
-                android:textColor="#FEF3C7"
-                android:textSize="12sp"
-                android:visibility="gone" />
-        </LinearLayout>
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCodecAuto"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="@string/codec_auto" />
 
-        <LinearLayout
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCodecH265"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/codec_h265" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCodecH264"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/codec_h264" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <!-- Bitrate -->
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swAutoBitrate"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:checked="true"
+                    android:text="@string/settings_bitrate_auto"
+                    android:textColor="@color/slamzy_on_surface" />
+
+                <TextView
+                    android:id="@+id/tvBitrateValue"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/slamzy_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.slider.Slider
+                    android:id="@+id/sliderBitrateMbps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:enabled="false"
+                    android:stepSize="1"
+                    android:value="16"
+                    android:valueFrom="2"
+                    android:valueTo="50" />
+
+                <!-- Capture Mode -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/settings_capture_mode_label"
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/cgCaptureMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    app:chipSpacingHorizontal="6dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCaptureMirror"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="@string/capture_mirror" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipCaptureVirtual"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/capture_virtual" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <!-- Node Device Toggles -->
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swEnableAudio"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:checked="true"
+                    android:text="@string/option_audio_enable"
+                    android:textColor="@color/slamzy_on_surface" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swBlankNodeScreen"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/option_blank_node_screen"
+                    android:textColor="@color/slamzy_on_surface" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swDisableCharging"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/option_disable_charging"
+                    android:textColor="@color/slamzy_on_surface" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:hint="@string/option_pairing_secret">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/etPairingSecret"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="textNoSuggestions"
+                        android:singleLine="true"
+                        android:textColor="@color/slamzy_on_surface"
+                        android:textSize="13sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Card 5: Live Connection Status & Collapsible Diagnostics -->
+        <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#1E293B"
-            android:orientation="vertical"
-            android:padding="12dp">
+            app:cardBackgroundColor="@color/slamzy_surface"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/slamzy_outline"
+            app:strokeWidth="1dp">
 
-            <TextView
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/quality_header"
-                android:textColor="#38BDF8"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="14dp">
 
-            <Spinner
-                android:id="@+id/spinnerQualityPreset"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp" />
+                <TextView
+                    android:id="@+id/tvConnectionStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/status_idle"
+                    android:textColor="@color/slamzy_on_surface"
+                    android:textSize="13sp" />
 
-            <CheckBox
-                android:id="@+id/cbEnableAudio"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:checked="true"
-                android:text="@string/option_audio_enable"
-                android:textColor="#E2E8F0" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnToggleLogs"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:paddingStart="0dp"
+                    android:paddingEnd="8dp"
+                    android:text="@string/btn_toggle_logs"
+                    android:textColor="@color/slamzy_secondary" />
 
-            <CheckBox
-                android:id="@+id/cbPreferH265"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:checked="false"
-                android:text="@string/option_prefer_h265"
-                android:textColor="#E2E8F0" />
+                <TextView
+                    android:id="@+id/tvHostLog"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@color/slamzy_bg"
+                    android:fontFamily="monospace"
+                    android:padding="10dp"
+                    android:text="Host diagnostics ready."
+                    android:textColor="@color/slamzy_on_surface_muted"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
 
-            <CheckBox
-                android:id="@+id/cbNodeScaling"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="@string/option_node_scaling"
-                android:textColor="#E2E8F0" />
-
-            <CheckBox
-                android:id="@+id/cbFloatingHud"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:checked="false"
-                android:text="@string/option_floating_hud"
-                android:textColor="#E2E8F0" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="@string/option_pairing_secret"
-                android:textColor="#94A3B8"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/etPairingSecret"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:background="#0F172A"
-                android:hint="@string/option_pairing_secret"
-                android:inputType="textNoSuggestions"
-                android:padding="8dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/btnGrantOverlay"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="@string/btn_grant_overlay"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/tvConnectionStatus"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:background="#0F172A"
-            android:padding="10dp"
-            android:text="@string/status_idle"
-            android:textColor="#CBD5E1"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/tvHostLog"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#020617"
-            android:fontFamily="monospace"
-            android:padding="8dp"
-            android:text="Host diagnostics ready."
-            android:textColor="#94A3B8"
-            android:textSize="11sp" />
-
-        <Button
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnConnectStart"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:backgroundTint="#22C55E"
+            android:layout_height="52dp"
+            android:layout_marginTop="14dp"
             android:text="@string/btn_connect_start"
-            android:textColor="#0B1220"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            app:backgroundTint="@color/slamzy_primary"
+            app:cornerRadius="14dp" />
 
-        <Button
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnDisconnect"
+            style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:layout_marginTop="8dp"
-            android:backgroundTint="#EF4444"
+            android:layout_marginBottom="16dp"
             android:enabled="false"
             android:text="@string/btn_disconnect"
-            android:textColor="#FFFFFF" />
+            android:textColor="@color/slamzy_error"
+            app:cornerRadius="14dp"
+            app:strokeColor="@color/slamzy_error" />
 
     </LinearLayout>
-</ScrollView>
+</androidx.core.widget.NestedScrollView>

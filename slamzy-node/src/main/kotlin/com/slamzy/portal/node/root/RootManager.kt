@@ -29,7 +29,8 @@ interface RootExecutor {
 }
 
 class ProcessRootExecutor(
-    private val suCandidatePaths: List<String> = DEFAULT_SU_PATHS
+    private val suCandidatePaths: List<String> = DEFAULT_SU_PATHS,
+    private val runningAsRoot: Boolean = false
 ) : RootExecutor {
 
     override fun findSuBinary(): String? {
@@ -50,6 +51,7 @@ class ProcessRootExecutor(
                 File("/sbin/magisk").exists() ||
                 File("/debug_ramdisk/magisk").exists() -> "Magisk"
             findSuBinary() != null -> "Generic su"
+            runningAsRoot -> "Direct uid=0"
             else -> "None detected"
         }
     }
@@ -58,12 +60,16 @@ class ProcessRootExecutor(
         if (spec.argv.isEmpty()) {
             return RootCommandResult(-1, "", "Empty command argv rejected")
         }
-        val joinedArgv = joinValidatedArgv(spec.argv)
-        val suExecutable = findSuBinary() ?: "su"
         val process = try {
-            ProcessBuilder(suExecutable, "-c", joinedArgv).start()
+            if (runningAsRoot) {
+                ProcessBuilder(spec.argv).start()
+            } else {
+                val joinedArgv = joinValidatedArgv(spec.argv)
+                val suExecutable = findSuBinary() ?: "su"
+                ProcessBuilder(suExecutable, "-c", joinedArgv).start()
+            }
         } catch (e: Exception) {
-            return RootCommandResult(-1, "", "Failed to spawn su: ${e.message}")
+            return RootCommandResult(-1, "", "Failed to spawn root command: ${e.message}")
         }
 
         return try {
@@ -127,7 +133,8 @@ class ProcessRootExecutor(
  * Centralized Root Controller entry point.
  *
  * Accepts ONLY [ValidatedRootOperation] or allowlisted named operations gated by
- * [RootCommandAllowlist] and an authenticated session flag. Never exposes arbitrary shell execution.
+ * [RootCommandAllowlist] and an authenticated session flag. Never exposes arbitrary shell execution
+ * and never runs `wm size` or `wm density`.
  */
 class RootManager(
     private val executor: RootExecutor = ProcessRootExecutor()
@@ -187,6 +194,37 @@ class RootManager(
 
     fun checkUinputNode(): Result<RootCommandResult> {
         return executeValidated(ValidatedRootOperation.CheckUinputNode)
+    }
+
+    fun grantPermission(packageName: String, permission: String): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.GrantAppPermission(packageName, permission))
+    }
+
+    fun setUsbFunction(function: String): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.SetUsbFunction(function))
+    }
+
+    fun setChargingEnabled(enabled: Boolean): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.SetChargingEnabled(enabled))
+    }
+
+    fun setScreenBlank(blanked: Boolean): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.SetScreenBlank(blanked))
+    }
+
+    fun killDaemonProcess(): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.KillDaemonProcess)
+    }
+
+    fun buildStartDaemonSpec(
+        apkPath: String,
+        nativeLibDir: String,
+        dataDir: String,
+        use64Bit: Boolean = true
+    ): Result<RootCommandSpec> {
+        return RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.StartDaemonAppProcess(apkPath, nativeLibDir, dataDir, use64Bit)
+        )
     }
 
     fun writeAllowlistedSysfs(kind: DeviceInterfaceKind, path: String, value: String): Result<RootCommandResult> {

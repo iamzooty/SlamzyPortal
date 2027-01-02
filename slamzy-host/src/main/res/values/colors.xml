@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="slamzy_bg">#090E1A</color>
+    <color name="slamzy_surface">#111827</color>
+    <color name="slamzy_surface_variant">#1E293B</color>
+    <color name="slamzy_surface_elevated">#162033</color>
+    <color name="slamzy_outline">#334155</color>
+    <color name="slamzy_primary">#22C55E</color>
+    <color name="slamzy_on_primary">#052E16</color>
+    <color name="slamzy_secondary">#38BDF8</color>
+    <color name="slamzy_on_secondary">#082F49</color>
+    <color name="slamzy_warning_bg">#78350F</color>
+    <color name="slamzy_warning_border">#F59E0B</color>
+    <color name="slamzy_warning_text">#FEF3C7</color>
+    <color name="slamzy_error">#EF4444</color>
+    <color name="slamzy_on_surface">#F8FAFC</color>
+    <color name="slamzy_on_surface_muted">#94A3B8</color>
+    <color name="slamzy_hud_bg">#CC0F172A</color>
+</resources>

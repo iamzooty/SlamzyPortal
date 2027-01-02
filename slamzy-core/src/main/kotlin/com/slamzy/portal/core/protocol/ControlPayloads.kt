@@ -1,7 +1,12 @@
 package com.slamzy.portal.core.protocol
 
+import com.slamzy.portal.core.display.CaptureMode
+import com.slamzy.portal.core.display.CodecCapabilityRange
+import com.slamzy.portal.core.display.CodecPreference
 import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.DisplayProfile
+import com.slamzy.portal.core.display.NodeDisplayCapabilities
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.session.TelemetrySnapshot
 import com.slamzy.portal.core.transport.TransportMode
@@ -62,8 +67,13 @@ data class AuthResultPayload(
     val reason: String
 )
 
+data class NodeCapabilitiesPayload(
+    val capabilities: NodeDisplayCapabilities
+)
+
 data class DisplayProfilePayload(
-    val profile: DisplayProfile
+    val profile: DisplayProfile,
+    val settings: StreamSettings = StreamSettings()
 )
 
 data class DisplayConfigAckPayload(
@@ -71,17 +81,33 @@ data class DisplayConfigAckPayload(
 )
 
 data class StreamStartPayload(
-    val audioEnabled: Boolean,
-    val targetBitrateBps: Int,
-    val codec: VideoCodec,
-    val maxWidth: Int = 1920,
-    val maxHeight: Int = 1080,
-    val targetFps: Int = 60,
-    val allowNodeScaling: Boolean = false
+    val settings: StreamSettings = StreamSettings()
+)
+
+data class StreamConfigUpdatePayload(
+    val settings: StreamSettings
 )
 
 data class StreamStopPayload(
     val reason: String
+)
+
+enum class NodeActionType(val wireId: Byte) {
+    REQUEST_KEYFRAME(0x01),
+    SET_SCREEN_BLANK(0x02),
+    SET_CHARGING(0x03),
+    WAKE_SCREEN(0x04),
+    SET_USB_FUNCTION(0x05);
+
+    companion object {
+        fun fromWireId(id: Byte): NodeActionType? = values().firstOrNull { it.wireId == id }
+    }
+}
+
+data class NodeActionPayload(
+    val action: NodeActionType,
+    val enabled: Boolean = false,
+    val stringArg: String = ""
 )
 
 data class HeartbeatPayload(
@@ -102,6 +128,8 @@ data class ErrorNoticePayload(
 object ControlPayloadCodec {
     private const val MAX_STRING_BYTES = 4096
     private const val MAX_ARRAY_BYTES = 4096
+    private const val MAX_CODEC_COUNT = 16
+    private const val MAX_FPS_MAP_ENTRIES = 64
 
     fun encodeAuthChallenge(p: AuthChallengePayload): ByteArray = encodeWith { out ->
         writeBytes(out, p.nonce)
@@ -152,19 +180,55 @@ object ControlPayloadCodec {
         return AuthResultPayload(accepted, sessionId, reason)
     }
 
+    fun encodeNodeCapabilities(p: NodeCapabilitiesPayload): ByteArray = encodeWith { out ->
+        val c = p.capabilities
+        out.writeInt(c.nativeWidthPx)
+        out.writeInt(c.nativeHeightPx)
+        out.writeInt(c.densityDpi)
+        out.writeInt(c.physicalRefreshRateHz)
+        writeCodecSet(out, c.supportedCodecs)
+        writeCodecCapMap(out, c.encoderCapabilities)
+        out.writeBoolean(c.audioCaptureAvailable)
+        out.writeBoolean(c.uinputAvailable)
+    }
+
+    fun decodeNodeCapabilities(bytes: ByteArray): NodeCapabilitiesPayload {
+        val buf = wrap(bytes)
+        val nativeWidthPx = readInt(buf)
+        val nativeHeightPx = readInt(buf)
+        val densityDpi = readInt(buf)
+        val physicalRefreshRateHz = readInt(buf)
+        val supportedCodecs = readCodecSet(buf)
+        val encoderCapabilities = readCodecCapMap(buf)
+        val audioCaptureAvailable = readBoolean(buf)
+        val uinputAvailable = readBoolean(buf)
+        ensureConsumed(buf)
+        return NodeCapabilitiesPayload(
+            NodeDisplayCapabilities(
+                nativeWidthPx = nativeWidthPx,
+                nativeHeightPx = nativeHeightPx,
+                densityDpi = densityDpi,
+                physicalRefreshRateHz = physicalRefreshRateHz,
+                supportedCodecs = supportedCodecs,
+                encoderCapabilities = encoderCapabilities,
+                audioCaptureAvailable = audioCaptureAvailable,
+                uinputAvailable = uinputAvailable
+            )
+        )
+    }
+
     fun encodeDisplayProfile(p: DisplayProfilePayload): ByteArray = encodeWith { out ->
         val profile = p.profile
         out.writeInt(profile.widthPx)
         out.writeInt(profile.heightPx)
         out.writeInt(profile.densityDpi)
-        out.writeInt(profile.refreshRateHz)
-        out.writeInt(profile.supportedCodecs.size)
-        for (codec in profile.supportedCodecs) {
-            out.writeByte(codec.wireId.toInt())
-        }
+        out.writeInt(profile.maxRefreshRateHz)
+        writeCodecSet(out, profile.supportedCodecs)
+        writeCodecCapMap(out, profile.decoderCapabilities)
         out.writeInt(profile.maxDecodeWidth)
         out.writeInt(profile.maxDecodeHeight)
         out.writeInt(profile.maxDecodeFps)
+        writeStreamSettings(out, p.settings)
     }
 
     fun decodeDisplayProfile(bytes: ByteArray): DisplayProfilePayload {
@@ -172,31 +236,27 @@ object ControlPayloadCodec {
         val widthPx = readInt(buf)
         val heightPx = readInt(buf)
         val densityDpi = readInt(buf)
-        val refreshRateHz = readInt(buf)
-        val codecCount = readInt(buf)
-        require(codecCount in 0..16) { "Invalid codecCount: $codecCount" }
-        val codecs = LinkedHashSet<VideoCodec>(codecCount)
-        for (i in 0 until codecCount) {
-            val wireId = readByte(buf)
-            val codec = VideoCodec.fromWireId(wireId)
-                ?: throw IllegalArgumentException("Unknown VideoCodec wireId: $wireId")
-            codecs.add(codec)
-        }
+        val maxRefreshRateHz = readInt(buf)
+        val codecs = readCodecSet(buf)
+        val decoderCapabilities = readCodecCapMap(buf)
         val maxDecodeWidth = readInt(buf)
         val maxDecodeHeight = readInt(buf)
         val maxDecodeFps = readInt(buf)
+        val settings = readStreamSettings(buf)
         ensureConsumed(buf)
         return DisplayProfilePayload(
-            DisplayProfile(
+            profile = DisplayProfile(
                 widthPx = widthPx,
                 heightPx = heightPx,
                 densityDpi = densityDpi,
-                refreshRateHz = refreshRateHz,
+                maxRefreshRateHz = maxRefreshRateHz,
                 supportedCodecs = codecs,
+                decoderCapabilities = decoderCapabilities,
                 maxDecodeWidth = maxDecodeWidth,
                 maxDecodeHeight = maxDecodeHeight,
                 maxDecodeFps = maxDecodeFps
-            )
+            ),
+            settings = settings
         )
     }
 
@@ -207,10 +267,16 @@ object ControlPayloadCodec {
         out.writeInt(r.targetFps)
         out.writeInt(r.bitrateBps)
         out.writeByte(r.codec.wireId.toInt())
-        out.writeBoolean(r.applyNodeScaling)
-        writeNullableInt(out, r.nodeTargetWidth)
-        writeNullableInt(out, r.nodeTargetHeight)
-        writeNullableInt(out, r.nodeTargetDensityDpi)
+        out.writeByte(r.captureMode.wireId.toInt())
+        out.writeBoolean(r.audioEnabled)
+        out.writeBoolean(r.blankNodeScreen)
+        out.writeBoolean(r.disableNodeCharging)
+        out.writeInt(r.hostMaxRefreshRateHz)
+        out.writeInt(r.hostDecoderMaxFps)
+        out.writeInt(r.nodeEncoderMaxFps)
+        out.writeInt(r.nodePhysicalRefreshRateHz)
+        out.writeInt(r.nodeNativeWidthPx)
+        out.writeInt(r.nodeNativeHeightPx)
     }
 
     fun decodeDisplayConfigAck(bytes: ByteArray): DisplayConfigAckPayload {
@@ -222,10 +288,18 @@ object ControlPayloadCodec {
         val codecId = readByte(buf)
         val codec = VideoCodec.fromWireId(codecId)
             ?: throw IllegalArgumentException("Unknown VideoCodec wireId: $codecId")
-        val applyNodeScaling = readBoolean(buf)
-        val nodeTargetWidth = readNullableInt(buf)
-        val nodeTargetHeight = readNullableInt(buf)
-        val nodeTargetDensityDpi = readNullableInt(buf)
+        val captureModeId = readByte(buf)
+        val captureMode = CaptureMode.fromWireId(captureModeId)
+            ?: throw IllegalArgumentException("Unknown CaptureMode wireId: $captureModeId")
+        val audioEnabled = readBoolean(buf)
+        val blankNodeScreen = readBoolean(buf)
+        val disableNodeCharging = readBoolean(buf)
+        val hostMaxRefreshRateHz = readInt(buf)
+        val hostDecoderMaxFps = readInt(buf)
+        val nodeEncoderMaxFps = readInt(buf)
+        val nodePhysicalRefreshRateHz = readInt(buf)
+        val nodeNativeWidthPx = readInt(buf)
+        val nodeNativeHeightPx = readInt(buf)
         ensureConsumed(buf)
         return DisplayConfigAckPayload(
             DisplayNegotiationResult(
@@ -234,45 +308,40 @@ object ControlPayloadCodec {
                 targetFps = targetFps,
                 bitrateBps = bitrateBps,
                 codec = codec,
-                applyNodeScaling = applyNodeScaling,
-                nodeTargetWidth = nodeTargetWidth,
-                nodeTargetHeight = nodeTargetHeight,
-                nodeTargetDensityDpi = nodeTargetDensityDpi
+                captureMode = captureMode,
+                audioEnabled = audioEnabled,
+                blankNodeScreen = blankNodeScreen,
+                disableNodeCharging = disableNodeCharging,
+                hostMaxRefreshRateHz = hostMaxRefreshRateHz,
+                hostDecoderMaxFps = hostDecoderMaxFps,
+                nodeEncoderMaxFps = nodeEncoderMaxFps,
+                nodePhysicalRefreshRateHz = nodePhysicalRefreshRateHz,
+                nodeNativeWidthPx = nodeNativeWidthPx,
+                nodeNativeHeightPx = nodeNativeHeightPx
             )
         )
     }
 
     fun encodeStreamStart(p: StreamStartPayload): ByteArray = encodeWith { out ->
-        out.writeBoolean(p.audioEnabled)
-        out.writeInt(p.targetBitrateBps)
-        out.writeByte(p.codec.wireId.toInt())
-        out.writeInt(p.maxWidth)
-        out.writeInt(p.maxHeight)
-        out.writeInt(p.targetFps)
-        out.writeBoolean(p.allowNodeScaling)
+        writeStreamSettings(out, p.settings)
     }
 
     fun decodeStreamStart(bytes: ByteArray): StreamStartPayload {
         val buf = wrap(bytes)
-        val audioEnabled = readBoolean(buf)
-        val targetBitrateBps = readInt(buf)
-        val codecId = readByte(buf)
-        val codec = VideoCodec.fromWireId(codecId)
-            ?: throw IllegalArgumentException("Unknown VideoCodec wireId: $codecId")
-        val maxWidth = readInt(buf)
-        val maxHeight = readInt(buf)
-        val targetFps = readInt(buf)
-        val allowNodeScaling = readBoolean(buf)
+        val settings = readStreamSettings(buf)
         ensureConsumed(buf)
-        return StreamStartPayload(
-            audioEnabled = audioEnabled,
-            targetBitrateBps = targetBitrateBps,
-            codec = codec,
-            maxWidth = maxWidth,
-            maxHeight = maxHeight,
-            targetFps = targetFps,
-            allowNodeScaling = allowNodeScaling
-        )
+        return StreamStartPayload(settings = settings)
+    }
+
+    fun encodeStreamConfigUpdate(p: StreamConfigUpdatePayload): ByteArray = encodeWith { out ->
+        writeStreamSettings(out, p.settings)
+    }
+
+    fun decodeStreamConfigUpdate(bytes: ByteArray): StreamConfigUpdatePayload {
+        val buf = wrap(bytes)
+        val settings = readStreamSettings(buf)
+        ensureConsumed(buf)
+        return StreamConfigUpdatePayload(settings = settings)
     }
 
     fun encodeStreamStop(p: StreamStopPayload): ByteArray = encodeWith { out ->
@@ -284,6 +353,23 @@ object ControlPayloadCodec {
         val reason = readString(buf)
         ensureConsumed(buf)
         return StreamStopPayload(reason)
+    }
+
+    fun encodeNodeAction(p: NodeActionPayload): ByteArray = encodeWith { out ->
+        out.writeByte(p.action.wireId.toInt())
+        out.writeBoolean(p.enabled)
+        writeString(out, p.stringArg)
+    }
+
+    fun decodeNodeAction(bytes: ByteArray): NodeActionPayload {
+        val buf = wrap(bytes)
+        val actionId = readByte(buf)
+        val action = NodeActionType.fromWireId(actionId)
+            ?: throw IllegalArgumentException("Unknown NodeActionType wireId: $actionId")
+        val enabled = readBoolean(buf)
+        val stringArg = readString(buf)
+        ensureConsumed(buf)
+        return NodeActionPayload(action = action, enabled = enabled, stringArg = stringArg)
     }
 
     fun encodeHeartbeat(p: HeartbeatPayload): ByteArray = encodeWith { out ->
@@ -353,6 +439,123 @@ object ControlPayloadCodec {
         return ErrorNoticePayload(code, message)
     }
 
+    private fun writeCodecSet(out: DataOutputStream, codecs: Set<VideoCodec>) {
+        require(codecs.size <= MAX_CODEC_COUNT) { "Too many codecs: ${codecs.size}" }
+        out.writeInt(codecs.size)
+        for (codec in codecs) {
+            out.writeByte(codec.wireId.toInt())
+        }
+    }
+
+    private fun readCodecSet(buf: ByteBuffer): Set<VideoCodec> {
+        val codecCount = readInt(buf)
+        require(codecCount in 0..MAX_CODEC_COUNT) { "Invalid codecCount: $codecCount" }
+        val codecs = LinkedHashSet<VideoCodec>(codecCount)
+        for (i in 0 until codecCount) {
+            val wireId = readByte(buf)
+            val codec = VideoCodec.fromWireId(wireId)
+                ?: throw IllegalArgumentException("Unknown VideoCodec wireId: $wireId")
+            codecs.add(codec)
+        }
+        return codecs
+    }
+
+    private fun writeCodecCapMap(
+        out: DataOutputStream,
+        caps: Map<VideoCodec, CodecCapabilityRange>
+    ) {
+        require(caps.size <= MAX_CODEC_COUNT) { "Too many codec capability entries: ${caps.size}" }
+        out.writeInt(caps.size)
+        for ((codec, range) in caps) {
+            out.writeByte(codec.wireId.toInt())
+            out.writeInt(range.maxWidth)
+            out.writeInt(range.maxHeight)
+            out.writeInt(range.widthAlignment)
+            out.writeInt(range.heightAlignment)
+            out.writeInt(range.maxFpsAtDefault)
+            require(range.fpsLimitsByHeight.size <= MAX_FPS_MAP_ENTRIES) {
+                "Too many fpsLimitsByHeight entries: ${range.fpsLimitsByHeight.size}"
+            }
+            out.writeInt(range.fpsLimitsByHeight.size)
+            for ((height, fps) in range.fpsLimitsByHeight) {
+                out.writeInt(height)
+                out.writeInt(fps)
+            }
+        }
+    }
+
+    private fun readCodecCapMap(buf: ByteBuffer): Map<VideoCodec, CodecCapabilityRange> {
+        val count = readInt(buf)
+        require(count in 0..MAX_CODEC_COUNT) { "Invalid capability map count: $count" }
+        val map = LinkedHashMap<VideoCodec, CodecCapabilityRange>(count)
+        for (i in 0 until count) {
+            val wireId = readByte(buf)
+            val codec = VideoCodec.fromWireId(wireId)
+                ?: throw IllegalArgumentException("Unknown VideoCodec wireId: $wireId")
+            val maxWidth = readInt(buf)
+            val maxHeight = readInt(buf)
+            val widthAlignment = readInt(buf)
+            val heightAlignment = readInt(buf)
+            val maxFpsAtDefault = readInt(buf)
+            val fpsCount = readInt(buf)
+            require(fpsCount in 0..MAX_FPS_MAP_ENTRIES) { "Invalid fpsLimitsByHeight count: $fpsCount" }
+            val fpsMap = LinkedHashMap<Int, Int>(fpsCount)
+            for (j in 0 until fpsCount) {
+                val h = readInt(buf)
+                val fps = readInt(buf)
+                fpsMap[h] = fps
+            }
+            map[codec] = CodecCapabilityRange(
+                maxWidth = maxWidth,
+                maxHeight = maxHeight,
+                widthAlignment = widthAlignment,
+                heightAlignment = heightAlignment,
+                maxFpsAtDefault = maxFpsAtDefault,
+                fpsLimitsByHeight = fpsMap
+            )
+        }
+        return map
+    }
+
+    private fun writeStreamSettings(out: DataOutputStream, settings: StreamSettings) {
+        out.writeFloat(settings.resolutionScale)
+        out.writeInt(settings.maxShortEdgePx)
+        out.writeInt(settings.fpsLimit)
+        out.writeByte(settings.codecPreference.wireId.toInt())
+        out.writeInt(settings.bitrateBps)
+        out.writeBoolean(settings.audioEnabled)
+        out.writeBoolean(settings.blankNodeScreen)
+        out.writeBoolean(settings.disableNodeCharging)
+        out.writeByte(settings.captureMode.wireId.toInt())
+    }
+
+    private fun readStreamSettings(buf: ByteBuffer): StreamSettings {
+        val resolutionScale = readFloat(buf)
+        val maxShortEdgePx = readInt(buf)
+        val fpsLimit = readInt(buf)
+        val codecPrefId = readByte(buf)
+        val codecPreference = CodecPreference.fromWireId(codecPrefId)
+            ?: throw IllegalArgumentException("Unknown CodecPreference wireId: $codecPrefId")
+        val bitrateBps = readInt(buf)
+        val audioEnabled = readBoolean(buf)
+        val blankNodeScreen = readBoolean(buf)
+        val disableNodeCharging = readBoolean(buf)
+        val captureModeId = readByte(buf)
+        val captureMode = CaptureMode.fromWireId(captureModeId)
+            ?: throw IllegalArgumentException("Unknown CaptureMode wireId: $captureModeId")
+        return StreamSettings(
+            resolutionScale = resolutionScale,
+            maxShortEdgePx = maxShortEdgePx,
+            fpsLimit = fpsLimit,
+            codecPreference = codecPreference,
+            bitrateBps = bitrateBps,
+            audioEnabled = audioEnabled,
+            blankNodeScreen = blankNodeScreen,
+            disableNodeCharging = disableNodeCharging,
+            captureMode = captureMode
+        )
+    }
+
     private inline fun encodeWith(block: (DataOutputStream) -> Unit): ByteArray {
         val baos = ByteArrayOutputStream()
         DataOutputStream(baos).use(block)
@@ -373,15 +576,6 @@ object ControlPayloadCodec {
         require(utf8.size <= MAX_STRING_BYTES) { "String exceeds $MAX_STRING_BYTES bytes" }
         out.writeInt(utf8.size)
         out.write(utf8)
-    }
-
-    private fun writeNullableInt(out: DataOutputStream, value: Int?) {
-        if (value == null) {
-            out.writeBoolean(false)
-        } else {
-            out.writeBoolean(true)
-            out.writeInt(value)
-        }
     }
 
     private fun readByte(buf: ByteBuffer): Byte {
@@ -408,10 +602,6 @@ object ControlPayloadCodec {
     private fun readFloat(buf: ByteBuffer): Float {
         require(buf.remaining() >= 4) { "Truncated float in control payload" }
         return buf.getFloat()
-    }
-
-    private fun readNullableInt(buf: ByteBuffer): Int? {
-        return if (readBoolean(buf)) readInt(buf) else null
     }
 
     private fun readBytes(buf: ByteBuffer, maxLen: Int): ByteArray {

@@ -1,7 +1,7 @@
 package com.slamzy.portal.host.ui
 
 import android.app.Activity
-import androidx.appcompat.app.AlertDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.slamzy.portal.core.transport.WiFiGamingNotice
 import com.slamzy.portal.core.transport.WiFiNoticeEvent
 import kotlinx.coroutines.CompletableDeferred
@@ -27,7 +27,7 @@ object WifiNoticeDialogHelper {
             ""
         }
 
-        AlertDialog.Builder(activity)
+        MaterialAlertDialogBuilder(activity)
             .setTitle(event?.title ?: WiFiGamingNotice.TITLE)
             .setMessage((event?.message ?: WiFiGamingNotice.MESSAGE) + detailSuffix)
             .setCancelable(false)

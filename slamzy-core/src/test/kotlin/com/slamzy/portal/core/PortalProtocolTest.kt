@@ -1,7 +1,12 @@
 package com.slamzy.portal.core
 
+import com.slamzy.portal.core.display.CaptureMode
+import com.slamzy.portal.core.display.CodecCapabilityRange
+import com.slamzy.portal.core.display.CodecPreference
 import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.DisplayProfile
+import com.slamzy.portal.core.display.NodeDisplayCapabilities
+import com.slamzy.portal.core.display.StreamSettings
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.protocol.AuthChallengePayload
 import com.slamzy.portal.core.protocol.AuthResponsePayload
@@ -13,12 +18,16 @@ import com.slamzy.portal.core.protocol.ErrorNoticePayload
 import com.slamzy.portal.core.protocol.FrameFragmenter
 import com.slamzy.portal.core.protocol.FrameReassembler
 import com.slamzy.portal.core.protocol.HeartbeatPayload
+import com.slamzy.portal.core.protocol.NodeActionPayload
+import com.slamzy.portal.core.protocol.NodeActionType
+import com.slamzy.portal.core.protocol.NodeCapabilitiesPayload
 import com.slamzy.portal.core.protocol.PacketLossTracker
 import com.slamzy.portal.core.protocol.PortalChannel
 import com.slamzy.portal.core.protocol.PortalFrame
 import com.slamzy.portal.core.protocol.PortalOpcode
 import com.slamzy.portal.core.protocol.PortalProtocol
 import com.slamzy.portal.core.protocol.ReassemblyResult
+import com.slamzy.portal.core.protocol.StreamConfigUpdatePayload
 import com.slamzy.portal.core.protocol.StreamStartPayload
 import com.slamzy.portal.core.protocol.StreamStopPayload
 import com.slamzy.portal.core.protocol.TelemetryPayload
@@ -37,6 +46,21 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PortalProtocolTest {
+
+    @Test
+    fun protocolConstantsFitAoaBulkBufferAndMaxAssembledFrame() {
+        assertEquals(30, PortalProtocol.HEADER_SIZE_BYTES)
+        assertEquals(16000, PortalProtocol.DEFAULT_MAX_FRAGMENT_PAYLOAD)
+        assertTrue(PortalProtocol.HEADER_SIZE_BYTES + PortalProtocol.DEFAULT_MAX_FRAGMENT_PAYLOAD <= 16384)
+        assertEquals(8 * 1024 * 1024, PortalProtocol.MAX_ASSEMBLED_FRAME_BYTES)
+
+        assertEquals(0x14.toByte(), PortalOpcode.NODE_CAPABILITIES.code)
+        assertEquals(0x15.toByte(), PortalOpcode.STREAM_CONFIG_UPDATE.code)
+        assertEquals(0x16.toByte(), PortalOpcode.NODE_ACTION.code)
+        assertEquals(PortalOpcode.NODE_CAPABILITIES, PortalOpcode.fromCode(0x14))
+        assertEquals(PortalOpcode.STREAM_CONFIG_UPDATE, PortalOpcode.fromCode(0x15))
+        assertEquals(PortalOpcode.NODE_ACTION, PortalOpcode.fromCode(0x16))
+    }
 
     @Test
     fun frameEncodeDecodeRoundTripAndStreamRead() {
@@ -142,7 +166,6 @@ class PortalProtocolTest {
         val reassembler = FrameReassembler()
         assertEquals(ReassemblyResult.Pending, reassembler.accept(fragments[2]))
         assertEquals(ReassemblyResult.Pending, reassembler.accept(fragments[0]))
-        // Duplicate fragment should remain pending without corrupting state
         assertEquals(ReassemblyResult.Pending, reassembler.accept(fragments[2]))
 
         val finalResult = reassembler.accept(fragments[1])
@@ -155,7 +178,7 @@ class PortalProtocolTest {
     }
 
     @Test
-    fun reassemblerDropsOversizedFrame() {
+    fun reassemblerDropsOversizedFrameAndZeroFragCount() {
         val reassembler = FrameReassembler(maxInFlightFrames = 4, maxTotalBytes = 1024)
         val frag0 = PortalFrame(
             opcode = PortalOpcode.VIDEO_NAL_UNIT,
@@ -178,11 +201,7 @@ class PortalProtocolTest {
         assertEquals(ReassemblyResult.Pending, reassembler.accept(frag0))
         val second = reassembler.accept(frag1)
         assertTrue(second is ReassemblyResult.Dropped)
-    }
 
-    @Test
-    fun reassemblerDropsZeroFragCount() {
-        val reassembler = FrameReassembler()
         val zeroFrag = PortalFrame(
             opcode = PortalOpcode.VIDEO_NAL_UNIT,
             channel = PortalChannel.VIDEO,
@@ -204,10 +223,10 @@ class PortalProtocolTest {
         val tracker = PacketLossTracker()
         tracker.recordSequence(1)
         tracker.recordSequence(2)
-        tracker.recordSequence(4) // 3 missing -> 1 lost
-        tracker.recordSequence(3) // 3 arrives out of order -> lost=0, outOfOrder=1
-        tracker.recordSequence(4) // duplicate
-        tracker.recordSequence(7) // 5, 6 missing -> 2 lost
+        tracker.recordSequence(4)
+        tracker.recordSequence(3)
+        tracker.recordSequence(4)
+        tracker.recordSequence(7)
 
         val stats = tracker.snapshot()
         assertEquals(6L, stats.receivedPackets)
@@ -224,7 +243,7 @@ class PortalProtocolTest {
     }
 
     @Test
-    fun controlPayloadCodecRoundTripsAllPayloads() {
+    fun controlPayloadCodecRoundTripsAllPayloadsIncludingNewOpcodes() {
         val challenge = AuthChallengePayload(
             nonce = byteArrayOf(1, 2, 3, 4),
             deviceId = "node-01",
@@ -252,8 +271,74 @@ class PortalProtocolTest {
             ControlPayloadCodec.decodeAuthResult(ControlPayloadCodec.encodeAuthResult(authResult))
         )
 
+        val nodeCaps = NodeCapabilitiesPayload(
+            NodeDisplayCapabilities(
+                nativeWidthPx = 720,
+                nativeHeightPx = 1612,
+                densityDpi = 320,
+                physicalRefreshRateHz = 90,
+                supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+                encoderCapabilities = mapOf(
+                    VideoCodec.H264 to CodecCapabilityRange(
+                        maxWidth = 1920,
+                        maxHeight = 1080,
+                        widthAlignment = 16,
+                        heightAlignment = 16,
+                        maxFpsAtDefault = 144,
+                        fpsLimitsByHeight = mapOf(720 to 165, 1080 to 144)
+                    ),
+                    VideoCodec.H265 to CodecCapabilityRange(
+                        maxWidth = 1920,
+                        maxHeight = 1080,
+                        widthAlignment = 16,
+                        heightAlignment = 16,
+                        maxFpsAtDefault = 120,
+                        fpsLimitsByHeight = mapOf(720 to 144, 1080 to 120)
+                    )
+                ),
+                audioCaptureAvailable = true,
+                uinputAvailable = true
+            )
+        )
+        assertEquals(
+            nodeCaps,
+            ControlPayloadCodec.decodeNodeCapabilities(ControlPayloadCodec.encodeNodeCapabilities(nodeCaps))
+        )
+
+        val settings = StreamSettings(
+            resolutionScale = 0.75f,
+            maxShortEdgePx = 720,
+            fpsLimit = 144,
+            codecPreference = CodecPreference.H265,
+            bitrateBps = 20_000_000,
+            audioEnabled = true,
+            blankNodeScreen = true,
+            disableNodeCharging = true,
+            captureMode = CaptureMode.VIRTUAL_DISPLAY
+        )
+
         val profile = DisplayProfilePayload(
-            DisplayProfile(1920, 1080, 420, 120, setOf(VideoCodec.H264, VideoCodec.H265), 1920, 1080, 120)
+            profile = DisplayProfile(
+                widthPx = 2400,
+                heightPx = 1080,
+                densityDpi = 420,
+                maxRefreshRateHz = 144,
+                supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+                decoderCapabilities = mapOf(
+                    VideoCodec.H265 to CodecCapabilityRange(
+                        maxWidth = 3840,
+                        maxHeight = 2160,
+                        widthAlignment = 16,
+                        heightAlignment = 16,
+                        maxFpsAtDefault = 144,
+                        fpsLimitsByHeight = mapOf(720 to 165, 1080 to 144, 2160 to 60)
+                    )
+                ),
+                maxDecodeWidth = 3840,
+                maxDecodeHeight = 2160,
+                maxDecodeFps = 144
+            ),
+            settings = settings
         )
         assertEquals(
             profile,
@@ -261,26 +346,52 @@ class PortalProtocolTest {
         )
 
         val ack = DisplayConfigAckPayload(
-            DisplayNegotiationResult(1920, 1080, 90, 18_000_000, VideoCodec.H265, true, 1920, 1080, 420)
+            DisplayNegotiationResult(
+                streamWidth = 720,
+                streamHeight = 1616,
+                targetFps = 144,
+                bitrateBps = 18_000_000,
+                codec = VideoCodec.H265,
+                captureMode = CaptureMode.VIRTUAL_DISPLAY,
+                audioEnabled = true,
+                blankNodeScreen = true,
+                disableNodeCharging = true,
+                hostMaxRefreshRateHz = 144,
+                hostDecoderMaxFps = 144,
+                nodeEncoderMaxFps = 144,
+                nodePhysicalRefreshRateHz = 90,
+                nodeNativeWidthPx = 720,
+                nodeNativeHeightPx = 1612
+            )
         )
         assertEquals(
             ack,
             ControlPayloadCodec.decodeDisplayConfigAck(ControlPayloadCodec.encodeDisplayConfigAck(ack))
         )
 
-        val start = StreamStartPayload(
-            audioEnabled = true,
-            targetBitrateBps = 14_000_000,
-            codec = VideoCodec.H264,
-            maxWidth = 1280,
-            maxHeight = 720,
-            targetFps = 90,
-            allowNodeScaling = true
-        )
+        val start = StreamStartPayload(settings = settings)
         assertEquals(
             start,
             ControlPayloadCodec.decodeStreamStart(ControlPayloadCodec.encodeStreamStart(start))
         )
+
+        val configUpdate = StreamConfigUpdatePayload(settings = settings.copy(fpsLimit = 0, blankNodeScreen = false))
+        assertEquals(
+            configUpdate,
+            ControlPayloadCodec.decodeStreamConfigUpdate(ControlPayloadCodec.encodeStreamConfigUpdate(configUpdate))
+        )
+
+        for (actionType in NodeActionType.values()) {
+            val action = NodeActionPayload(
+                action = actionType,
+                enabled = actionType == NodeActionType.SET_SCREEN_BLANK,
+                stringArg = if (actionType == NodeActionType.SET_USB_FUNCTION) "rndis,adb" else ""
+            )
+            assertEquals(
+                action,
+                ControlPayloadCodec.decodeNodeAction(ControlPayloadCodec.encodeNodeAction(action))
+            )
+        }
 
         val stop = StreamStopPayload("user_disconnect")
         assertEquals(
@@ -295,7 +406,7 @@ class PortalProtocolTest {
         )
 
         val telemetry = TelemetryPayload(
-            TelemetrySnapshot(60.0f, 13.5f, TransportMode.USB_ETHERNET, 6, 1920, 1080, 0.0f, true)
+            TelemetrySnapshot(144.0f, 18.5f, TransportMode.USB_ETHERNET, 4, 720, 1616, 0.0f, true)
         )
         assertEquals(
             telemetry,

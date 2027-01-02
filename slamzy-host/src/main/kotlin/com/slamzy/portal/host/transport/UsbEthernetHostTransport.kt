@@ -7,18 +7,24 @@ import android.net.NetworkCapabilities
 import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportChannel
 import com.slamzy.portal.core.transport.TransportMode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class UsbEthernetHostTransport(
     private val context: Context
 ) : HostTransportClient {
+
+    companion object {
+        private const val PROBE_CONNECT_TIMEOUT_MS = 500
+    }
 
     override val mode: TransportMode = TransportMode.USB_ETHERNET
 
@@ -32,24 +38,50 @@ class UsbEthernetHostTransport(
             throw IOException("No USB Ethernet (CDC-ECM/RNDIS) interface or gateway detected")
         }
 
-        var lastError: Throwable? = null
-        for (ip in candidates) {
-            try {
-                return@withContext SocketTransportChannel.connectTcp(
-                    mode = TransportMode.USB_ETHERNET,
-                    host = ip,
-                    port = ConnectionConstants.CONTROL_PORT,
-                    timeoutMs = 1200
-                )
-            } catch (t: Throwable) {
-                lastError = t
-            }
+        val winner = probeEndpointsConcurrently(candidates)
+        if (winner != null) {
+            return@withContext winner
         }
         throw IOException(
-            "Unable to reach Compute node over USB Ethernet (tried ${candidates.joinToString()})",
-            lastError
+            "Unable to reach Compute node over USB Ethernet (probed ${candidates.joinToString()})"
         )
     }
+
+    private suspend fun probeEndpointsConcurrently(candidates: List<String>): SocketTransportChannel? =
+        coroutineScope {
+            val result = CompletableDeferred<SocketTransportChannel?>()
+            val remaining = AtomicInteger(candidates.size)
+            val claimed = AtomicBoolean(false)
+
+            val jobs = candidates.map { ip ->
+                launch(Dispatchers.IO) {
+                    val channel = runCatching {
+                        SocketTransportChannel.connectTcp(
+                            mode = TransportMode.USB_ETHERNET,
+                            host = ip,
+                            port = ConnectionConstants.CONTROL_PORT,
+                            timeoutMs = PROBE_CONNECT_TIMEOUT_MS
+                        )
+                    }.getOrNull()
+
+                    if (channel != null) {
+                        if (claimed.compareAndSet(false, true)) {
+                            result.complete(channel)
+                        } else {
+                            runCatching { channel.close() }
+                        }
+                    } else if (remaining.decrementAndGet() == 0 && !result.isCompleted) {
+                        result.complete(null)
+                    }
+                }
+            }
+
+            try {
+                result.await()
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+        }
 
     private fun discoverUsbEthernetEndpoints(): List<String> {
         val candidates = linkedSetOf<String>()
@@ -92,7 +124,6 @@ class UsbEthernetHostTransport(
         } catch (_: Throwable) {
         }
 
-        // Filter only reachable/responding sockets when probing? Keep ordered list for fast TCP attempts.
         return candidates.toList()
     }
 
@@ -118,7 +149,6 @@ class UsbEthernetHostTransport(
         val parts = localIpv4.split('.')
         if (parts.size != 4) return
         val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
-        // Common USB tethering / CDC-ECM / RNDIS Compute peer addresses
         val commonLastOctets = listOf(1, 129, 2, 42, 100)
         for (last in commonLastOctets) {
             val candidate = "$prefix.$last"

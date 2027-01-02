@@ -1,94 +1,87 @@
-# SLAMZY PORTAL V0.1 — Root Setup & Troubleshooting Guide
+# SLAMZY PORTAL — Root Setup & Troubleshooting Guide
 
-This guide covers configuring the rooted **Compute (`slamzy-node`)** device (Android 10+) and recovering from common root, `/dev/uinput`, `MediaProjection`, and display-scaling edge cases.
-
----
-
-## 1. Root Verification (Magisk / KernelSU / APatch)
-
-`slamzy-node` does **not** rely on merely checking whether a `su` binary exists on `$PATH`. During onboarding (`NodeOnboardingChecker`), it probes:
-1. **Real privileged execution**: runs `id` through `su` via `RootCommandAllowlist` (`VerifyRootIdentity`) and requires `uid=0(root)` in output.
-2. **Independent capability checks**:
-   - `/dev/uinput` node presence and access
-   - `slamzy_uinput` helper binary availability
-   - Display control (`wm size` / `wm density`)
-   - Backlight & charging sysfs interface availability (optional / hardware-dependent)
-
-### Recommended Root Managers
-- **Magisk**: Grant superuser permission when prompted on first launch. Ensure `slamzy-node` (`com.slamzy.portal.node`) is **not** on the DenyList.
-- **KernelSU**: Open the KernelSU Manager app -> Superuser tab -> enable root access for `SLAMZY PORTAL Node` (`com.slamzy.portal.node`).
-- **APatch**: Grant root authorization to `com.slamzy.portal.node` in APatch Manager.
+This guide covers configuring the headless rooted **Compute Node (`slamzy-node`)** device (reference target: TECNO KJ5 / SPARK 20, Android 13 SDK 33, `arm64-v8a`, MediaTek Helio G85, Magisk root) and troubleshooting root, `/dev/uinput`, `SurfaceControl`, and audio/display edge cases.
 
 ---
 
-## 2. Deploying the Standalone `slamzy_uinput` Helper
+## 1. Headless Zero-Touch Root Architecture
 
-Gradle builds `slamzy-node` with **zero NDK requirement**. Virtual touch, keyboard, and gamepad injection on `/dev/uinput` is handled by the standalone C helper `tools/uinput_helper/slamzy_uinput.c`, which reads little-endian binary frames over stdin (`0x01 CMD_CREATE_DEVICE`, `0x02 CMD_INPUT_EVENT`, `0x03 CMD_DESTROY_DEVICE`, `0xFF CMD_SHUTDOWN`).
+After installing `slamzy-node-debug.apk` and granting root once, `slamzy-node` operates **completely headlessly and zero-touch**:
+- `BootAndUsbReceiver` (`directBootAware=true`) triggers on `BOOT_COMPLETED`, `LOCKED_BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, and `USB_ACCESSORY_ATTACHED`.
+- `NodeDaemonService` runs as a `connectedDevice` foreground service, registers `_slamzyportal._tcp` via `NsdManager`, auto-grants `POST_NOTIFICATIONS` and `RECORD_AUDIO` via `RootManager`, terminates any stale daemon instance (`KillDaemonProcess`), and spawns `SlamzyDaemonMain` as `uid=0` using `/system/bin/app_process64`.
+- `SlamzyDaemonMain` initializes `Looper.prepareMainLooper()`, `ActivityThread.systemMain().systemContext`, and in-process `HiddenApiBypass` (without mutating global Android `hidden_api_policy` settings).
+- `HeadlessDisplayCapturer` creates a `SurfaceControl.createDisplay("slamzy-mirror", true)` (or `DisplayManagerGlobal` virtual display) directly wired to `VideoEncoderPipeline` (`c2.mtk.*` / `OMX.MTK.*`) — **zero `MediaProjection` consent dialogs** and **zero `wm size` / `wm density` display mutations**.
 
-### Compiling `slamzy_uinput`
-On a build machine with the Android NDK toolchain (or `clang` / `gcc` for local testing):
+### Granting Root (Magisk / KernelSU / APatch)
+During onboarding and daemon startup, `RootManager` validates genuine `uid=0` execution via `RootCommandAllowlist` (`id -u` returning `0`), rather than only checking for a `su` binary.
+
+- **Magisk (Recommended for TECNO KJ5)**:
+  1. Launch `SLAMZY PORTAL Node` once after installation (or let `BootAndUsbReceiver` trigger on USB attach/boot) and tap **Grant** on the Magisk superuser prompt for `com.slamzy.portal.node`.
+  2. Verify `com.slamzy.portal.node` is **not** added to Magisk DenyList / Zygisk enforce-denylist targets.
+  3. Recommended: Disable battery optimization ("Unrestricted") for `SLAMZY PORTAL Node` in Android Settings so MediaTek/HiOS power management does not throttle `NodeDaemonService`.
+- **KernelSU / APatch**:
+  - Enable root authorization for `com.slamzy.portal.node` in KernelSU Manager or APatch Manager.
+
+---
+
+## 2. Bundled `arm64-v8a` `/dev/uinput` Helper (`libslamzy_uinput.so`)
+
+You do **not** need to compile or push `slamzy_uinput` manually when using CI-built `slamzy-node-debug.apk`:
+- GitHub Actions CI cross-compiles `tools/uinput_helper/slamzy_uinput.c` using Android NDK `26.3.11579264` (`aarch64-linux-android29-clang -O2 -Wall -Wextra -Werror -fPIE -pie`) into `slamzy-node/src/main/jniLibs/arm64-v8a/libslamzy_uinput.so`.
+- `slamzy-node` sets `useLegacyPackaging = true` and `android:extractNativeLibs="true"`, extracting `libslamzy_uinput.so` automatically into `<nativeLibraryDir>/libslamzy_uinput.so` with executable permissions.
+- `InputInjector` inside the `uid=0` `SlamzyDaemonMain` process executes `<nativeLibraryDir>/libslamzy_uinput.so` directly (with `/data/local/tmp/slamzy_uinput` checked as an override fallback) to create virtual Linux `/dev/uinput` Touch (`ABS_MT_SLOT` 0..9, `INPUT_PROP_DIRECT`), Keyboard, and Gamepad devices.
+- If `/dev/uinput` is blocked by a custom kernel or SELinux policy, `InputInjector` automatically falls back to `InputManagerGlobal.injectInputEvent` inside the `uid=0` daemon.
+
+### Verifying `libslamzy_uinput.so` and Daemon Status on Device
 ```bash
-# ARM64 Android Compute device (static binary, API 29+)
-aarch64-linux-android29-clang -O2 -Wall -Wextra -static \
-  tools/uinput_helper/slamzy_uinput.c -o slamzy_uinput
+adb -s <NODE_SERIAL> shell su -c "id"
+adb -s <NODE_SERIAL> shell su -c "ls -l /dev/uinput"
+adb -s <NODE_SERIAL> shell "ls -l /data/app/*/com.slamzy.portal.node*/lib/arm64/libslamzy_uinput.so"
+adb -s <NODE_SERIAL> shell "ps -ef | grep slamzy_node_daemon"
 ```
-
-### Installing onto the Rooted Compute Device
-```bash
-adb push slamzy_uinput /data/local/tmp/slamzy_uinput
-adb shell su -c "mkdir -p /data/local/slamzy && mv /data/local/tmp/slamzy_uinput /data/local/slamzy/slamzy_uinput && chmod 0755 /data/local/slamzy/slamzy_uinput"
-```
-You can also place the binary inside `slamzy-node`'s app-private directory if preferred (`/data/user/0/com.slamzy.portal.node/files/slamzy_uinput`); `InputInjector` checks standard helper locations and invokes it under `su`.
 
 ---
 
 ## 3. Troubleshooting `/dev/uinput` & SELinux
 
-### Symptom: `open /dev/uinput failed: Permission denied` or `No such file or directory`
-1. Verify the kernel exposes `/dev/uinput` (or `/dev/input/uinput`):
+### Symptom: `uinputReady=false` or `InputManagerGlobal` fallback active in `NodeMainActivity`
+1. Confirm the kernel exposes `/dev/uinput`:
    ```bash
-   adb shell su -c "ls -l /dev/uinput /dev/input/uinput"
+   adb -s <NODE_SERIAL> shell su -c "ls -l /dev/uinput /dev/input/uinput"
    ```
-2. Verify root identity is genuinely `uid=0`:
+2. Verify `SlamzyDaemonMain` is running as `uid=0` (`slamzy_node_daemon` in `ps -ef`).
+3. Check kernel/SELinux audit logs for `avc: denied` on `uinput_device` or `uhid_device`:
    ```bash
-   adb shell su -c "id"
+   adb -s <NODE_SERIAL> shell su -c "dmesg | grep -i uinput"
    ```
-3. **SELinux denials**: Check `dmesg` or `logcat` for `avc: denied` targeting `uinput_device` or `uhid_device`.
-   - On kernels with permissive or Magisk/KernelSU policy rules, `su` domains usually allow `uinput_device` ioctls (`UI_SET_EVBIT`, `UI_DEV_CREATE`).
-   - If your ROM blocks `uinput` even from `su`, allow it via your root manager's `supolicy` / `ksud` policy or test temporarily with `setenforce 0` (testing only) to confirm SELinux is the blocker.
-4. **Virtual device still attached after crash**: Running `CMD_SHUTDOWN` (`0xFF`) or closing stdin causes `slamzy_uinput` to execute `UI_DEV_DESTROY` and exit. Killing any leftover process immediately closes the fd and prompts the kernel to destroy the virtual input node:
+   - Magisk `su` usually permits `uinput` ioctls (`UI_SET_EVBIT`, `UI_DEV_CREATE`). If a strict kernel policy blocks `uinput`, add a `supolicy` rule in your root manager or rely on the built-in `InputManagerGlobal` fallback.
+4. Confirm clean virtual device teardown if testing manually:
    ```bash
-   adb shell su -c "pkill -f slamzy_uinput"
+   adb -s <NODE_SERIAL> shell su -c "pkill -f libslamzy_uinput"
    ```
 
 ---
 
-## 4. Android 14+ `MediaProjection` Per-Session Consent
+## 4. Screen Blanking, Charging Bypass & Recovery
 
-- Starting in Android 14 (API 34), `MediaProjection` consent tokens **cannot be reused** across sessions, and `startForeground(..., ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` **must** be called before `MediaProjectionManager.getMediaProjection(resultCode, data)`.
-- `slamzy-node` enforces fresh consent per session via `ProjectionSessionGuard` and registers `MediaProjection.Callback.onStop()` prior to `createVirtualDisplay()`.
-- **If screen capture stops unexpectedly**:
-  1. Confirm the notification permission (`POST_NOTIFICATIONS`) is granted so the foreground projection service is not blocked.
-  2. Check that battery optimization ("Unrestricted") is enabled for `slamzy-node` so the OS does not kill the foreground capture service during long sessions.
-  3. Re-grant the system `MediaProjection` dialog on the next session start.
+- **Zero Screen Shrinkage**: `slamzy-node` never executes `wm size` or `wm density`. Your Node phone's physical display geometry remains untouched at all times.
+- **Physical Screen Blanking**: When enabled from `slamzy-host` (`blankNodeScreen`), `DeviceController` uses `SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF=0)` (with backlight sysfs fallback) **only after** `VideoEncoderPipeline` confirms `streamStable == true`, and restores `POWER_MODE_NORMAL=2` via `SessionRestoreModel` on disconnect, cable yank, or daemon shutdown.
+- **Thermal Charging Bypass**: When `disableNodeCharging` is enabled from `slamzy-host`, `DeviceController` writes to allowlisted PMIC sysfs nodes (`/sys/class/power_supply/(battery|mtk-master-charger|charger)/...`) or falls back to `dumpsys battery unplug` / `dumpsys battery reset` on MediaTek devices without writable charging sysfs.
 
----
-
-## 5. Display Scaling, Screen Blanking & State Restoration Recovery
-
-`slamzy-node` captures your baseline `wm size`, `wm density`, screen brightness, and power settings via `SessionRestoreModel` before modifying anything, and restores them idempotently on normal stop, `MediaProjection.Callback.onStop()`, heartbeat timeout, or disconnect. Screen dimming/blanking only activates **after** the stream is confirmed stable.
-
-If a hard battery pull or kernel panic leaves your Compute device with scaled resolution, custom density, or a dimmed screen, recover manually over ADB:
-
+### Manual Recovery After Unexpected Power Loss / Hard Crash
+If an abrupt battery loss or kernel panic leaves the Node display blanked or charging unplugged:
 ```bash
-# Restore original display resolution and DPI
-adb shell wm size reset
-adb shell wm density reset
+# Wake physical display power mode & restore brightness
+adb -s <NODE_SERIAL> shell su -c "service call SurfaceFlinger 1000 i32 2"
+adb -s <NODE_SERIAL> shell input keyevent KEYCODE_WAKEUP
 
-# Restore screen brightness and wake display
-adb shell settings put system screen_brightness_mode 1
-adb shell settings put system screen_brightness 128
-adb shell input keyevent KEYCODE_WAKEUP
+# Reset battery charging state if dumpsys battery unplug was active
+adb -s <NODE_SERIAL> shell su -c "dumpsys battery reset"
 ```
 
-If experimental charging control was toggled and not restored on an unexpected power loss, rebooting the device or writing `1` back to the detected battery charging sysfs control restores normal charging immediately.
+---
+
+## 5. Audio Capture (`REMOTE_SUBMIX`) Notes
+- `AudioCapturePipeline` uses `AudioRecord(MediaRecorder.AudioSource.REMOTE_SUBMIX)` inside the `uid=0` daemon (`48 kHz` stereo PCM16).
+- While active, internal game audio routes cleanly to `slamzy-host` and mutes the Node phone's local speaker.
+- If an app or OEM policy restricts `REMOTE_SUBMIX`, audio degrades gracefully (`audioAvailable = false`) while video and input continue unaffected; you can also toggle audio live from `NodeSettingsBottomSheet` on the Host.

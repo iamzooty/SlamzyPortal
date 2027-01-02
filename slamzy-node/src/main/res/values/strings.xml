@@ -1,28 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SLAMZY PORTAL Node</string>
-    <string name="node_subtitle">Compute Device (Rooted Android 10+)</string>
-    <string name="section_onboarding">Onboarding &amp; Capability Checks</string>
-    <string name="section_transport">Transport Selection (USB-C Primary Default)</string>
-    <string name="section_session_options">Capture, Display &amp; Device Options</string>
-    <string name="btn_run_checks">Re-run Root &amp; Interface Checks</string>
-    <string name="btn_grant_notifications">Grant Notification Permission</string>
-    <string name="btn_grant_audio">Grant Audio Capture Permission</string>
-    <string name="btn_grant_overlay">Enable Overlay Permission (Optional HUD)</string>
-    <string name="btn_start_session">Start Compute Stream Session</string>
-    <string name="btn_stop_session">Stop Session &amp; Restore Device</string>
-    <string name="transport_usb_aoa">USB-C AOA 2.0 (Primary Default)</string>
-    <string name="transport_usb_eth">USB-C Ethernet (ECM/RNDIS)</string>
-    <string name="transport_usb_adb">USB-C ADB Tunnel (Port 38402)</string>
-    <string name="transport_wifi_nsd">Local Wi-Fi Fallback (_slamzyportal._tcp)</string>
-    <string name="wifi_warning_banner">Warning: Wi-Fi is a fallback only. USB-C is recommended for competitive multiplayer gaming.</string>
-    <string name="opt_audio_capture">Capture Internal Audio (AudioPlaybackCapture)</string>
-    <string name="opt_display_scaling">Allow Root Display Scaling (wm size / density)</string>
-    <string name="opt_screen_blank">Dim / Blank Compute Screen After Stream Stabilizes</string>
-    <string name="opt_charging_control">Experimental Charging Control (Capability Detected)</string>
-    <string name="opt_floating_hud">Show Floating Telemetry HUD</string>
-    <string name="notif_channel_name">SLAMZY PORTAL Compute Capture</string>
-    <string name="notif_capture_title">SLAMZY PORTAL Compute Stream Active</string>
-    <string name="notif_capture_text">Streaming display and input over authenticated session.</string>
-    <string name="hud_disconnect">Disconnect</string>
+    <string name="node_subtitle">Headless Zero-Touch Compute Daemon (Rooted Android 10+)</string>
+    <string name="section_daemon_status">Daemon &amp; Root Status</string>
+    <string name="section_capabilities">Native Input, Encoder &amp; Transports</string>
+    <string name="section_live_logs">Live Daemon Telemetry &amp; Logs</string>
+    <string name="headless_notice">Zero-Touch Mode: All resolution, FPS, codec, audio, screen blanking, and transport controls are managed automatically from the Host app.</string>
+    <string name="notif_channel_name">SLAMZY PORTAL Headless Node Daemon</string>
+    <string name="notif_daemon_title">SLAMZY PORTAL Node Active</string>
+    <string name="notif_daemon_text">Headless compute daemon listening on USB-C and _slamzyportal._tcp.</string>
 </resources>

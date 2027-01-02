@@ -2,25 +2,60 @@
 <resources>
     <string name="app_name">SLAMZY PORTAL Host</string>
     <string name="host_role_title">Host Display &amp; Controller</string>
-    <string name="host_role_subtitle">Zero-root plug-and-play USB-C primary display, audio output &amp; controller for a rooted Compute node.</string>
-    <string name="display_profile_header">Host Display &amp; Decoder Profile</string>
+    <string name="host_role_subtitle">Zero-root USB-C primary display, low-latency audio &amp; input controller for a headless rooted Compute Node.</string>
+
+    <string name="display_profile_header">Host Display &amp; Hardware Decoder</string>
+    <string name="decoupling_title">Virtual / Mirror Capture Decoupling</string>
+    <string name="decoupling_body">Compute Node mirror &amp; virtual display capture feeds the hardware encoder BufferQueue directly—decoupling stream FPS from the Node phone\'s physical panel refresh rate (e.g. 90 Hz) and scaling dynamically up to the Node encoder\'s and Host display\'s true limit (144 Hz / 165 Hz+).</string>
+
     <string name="transport_header">Transport Selection (USB-C Primary)</string>
     <string name="transport_auto_usb">Auto USB-C Primary (AOA &gt; ECM/RNDIS &gt; ADB)</string>
     <string name="transport_usb_aoa">USB-C AOA 2.0 (Primary Bulk)</string>
     <string name="transport_usb_ethernet">USB-C Ethernet (CDC-ECM / RNDIS)</string>
-    <string name="transport_usb_adb">USB-C ADB Tunnel (127.0.0.1:38402 + HMAC)</string>
+    <string name="transport_usb_adb">USB-C ADB Tunnel (127.0.0.1:38402 + Direct USB)</string>
     <string name="transport_wifi_fallback">Local Wi-Fi Fallback (_slamzyportal._tcp)</string>
-    <string name="quality_header">Requested Stream Profile</string>
-    <string name="option_audio_enable">Enable Audio Playback (48 kHz PCM16)</string>
-    <string name="option_prefer_h265">Prefer H.265 (HEVC) if supported</string>
-    <string name="option_node_scaling">Allow Compute display scaling to Host</string>
-    <string name="option_floating_hud">Enable Floating Telemetry HUD (Overlay)</string>
+    <string name="wifi_manual_ip_hint">Optional Node Wi-Fi IP (leave blank for mDNS / UDP discovery)</string>
+
+    <string name="settings_header">Remote Node Stream Settings</string>
+    <string name="settings_resolution_label">Resolution Scale (Native Aspect Preserved)</string>
+    <string name="scale_native">100% Native</string>
+    <string name="scale_75">75%</string>
+    <string name="scale_50">50%</string>
+    <string name="scale_1080p">1080p Cap</string>
+    <string name="scale_720p">720p Cap</string>
+
+    <string name="settings_fps_auto">Target FPS: Auto Max (Host + Node Encoder)</string>
+    <string name="settings_codec_label">Video Codec</string>
+    <string name="codec_auto">Auto</string>
+    <string name="codec_h265">H.265</string>
+    <string name="codec_h264">H.264</string>
+
+    <string name="settings_bitrate_auto">Bitrate: Auto (Resolution &amp; FPS Scaled)</string>
+    <string name="settings_capture_mode_label">Node Capture Mode</string>
+    <string name="capture_mirror">Mirror</string>
+    <string name="capture_virtual">Virtual Display</string>
+
+    <string name="option_audio_enable">Enable Audio Playback (48 kHz Stereo PCM16)</string>
+    <string name="option_blank_node_screen">Blank Node Physical Screen During Stream</string>
+    <string name="option_disable_charging">Disable Node Battery Charging (Thermal Bypass)</string>
     <string name="option_pairing_secret">Session Pairing Secret (Optional, defaults to USB auto-pair)</string>
-    <string name="btn_grant_overlay">Grant Overlay Permission</string>
+
     <string name="btn_connect_start">Connect &amp; Start Display</string>
     <string name="btn_disconnect">Disconnect</string>
-    <string name="btn_switch_usb">Switch to USB-C Primary</string>
-    <string name="status_idle">Idle — Connect Compute node via USB-C cable.</string>
-    <string name="hud_disconnect">Disconnect</string>
+    <string name="btn_toggle_logs">Show Diagnostics Log</string>
+    <string name="btn_hide_logs">Hide Diagnostics Log</string>
+    <string name="status_idle">Idle — Connect Compute Node via USB-C cable.</string>
+
     <string name="hud_waiting">Waiting for stream telemetry…</string>
+    <string name="hud_wifi_badge">WIFI</string>
+    <string name="hud_settings">Settings</string>
+    <string name="hud_disconnect">Exit</string>
+    <string name="hud_collapse_desc">Collapse or expand HUD</string>
+
+    <string name="sheet_title">Live Node Controls &amp; Settings</string>
+    <string name="sheet_quick_actions">Quick Node Actions</string>
+    <string name="action_request_keyframe">Keyframe</string>
+    <string name="action_blank_screen">Blank Screen</string>
+    <string name="action_wake_screen">Wake Screen</string>
+    <string name="btn_apply_live">Apply Live Settings</string>
 </resources>

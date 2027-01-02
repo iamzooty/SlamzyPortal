@@ -26,6 +26,9 @@ enum class PortalOpcode(val code: Byte) {
     DISPLAY_CONFIG_ACK(0x11),
     STREAM_START(0x12),
     STREAM_STOP(0x13),
+    NODE_CAPABILITIES(0x14),
+    STREAM_CONFIG_UPDATE(0x15),
+    NODE_ACTION(0x16),
     VIDEO_NAL_UNIT(0x20),
     AUDIO_PCM_FRAME(0x21),
     INPUT_TOUCH_EVENT(0x30),
@@ -45,7 +48,7 @@ enum class PortalOpcode(val code: Byte) {
 object PortalProtocol {
     const val MAGIC: Short = 0x534C
     const val HEADER_SIZE_BYTES = 30
-    const val DEFAULT_MAX_FRAGMENT_PAYLOAD = 16384
+    const val DEFAULT_MAX_FRAGMENT_PAYLOAD = 16000
     const val MAX_ASSEMBLED_FRAME_BYTES = 8 * 1024 * 1024
     const val FLAG_KEYFRAME: Byte = 0x01
     const val FLAG_FRAG_START: Byte = 0x02

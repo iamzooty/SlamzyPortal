@@ -178,110 +178,110 @@ class HeartbeatReconnectStateMachine(
 }
 
 data class SavedNodeDeviceState(
-    val originalWmSize: String? = null,
-    val originalWmDensity: Int? = null,
     val originalBrightness: Int? = null,
     val originalScreenBlanked: Boolean = false,
     val chargingModified: Boolean = false,
     val originalChargingEnabled: Boolean? = null,
     val uinputDevicesActive: Boolean = false,
-    val mediaProjectionActive: Boolean = false
+    val capturerActive: Boolean = false
 )
 
 enum class RestoreStep {
     RELEASE_INPUTS,
     DESTROY_UINPUT,
-    RESTORE_DISPLAY_SIZE,
-    RESTORE_DISPLAY_DENSITY,
     RESTORE_SCREEN_BLANK_AND_BRIGHTNESS,
     RESTORE_CHARGING,
-    RELEASE_MEDIA_PROJECTION
+    RELEASE_CAPTURER
 }
 
 class SessionRestoreModel {
     private var baseline: SavedNodeDeviceState? = null
-    private var sizeModified = false
-    private var densityModified = false
-    private var screenBlanked = false
-    private var brightnessModified = false
-    private var chargingModified = false
-    private var uinputActive = false
-    private var mediaProjectionActive = false
+
+    var uinputActive: Boolean = false
+        private set
+    var powerModeBlanked: Boolean = false
+        private set
+    var brightnessModified: Boolean = false
+        private set
+    var chargingModified: Boolean = false
+        private set
+    var capturerActive: Boolean = false
+        private set
 
     fun captureBaseline(state: SavedNodeDeviceState) {
         baseline = state
+        powerModeBlanked = state.originalScreenBlanked
         chargingModified = state.chargingModified
         uinputActive = state.uinputDevicesActive
-        mediaProjectionActive = state.mediaProjectionActive
+        capturerActive = state.capturerActive
     }
 
-    fun markDisplayModified(sizeModified: Boolean, densityModified: Boolean) {
-        if (sizeModified) this.sizeModified = true
-        if (densityModified) this.densityModified = true
-    }
+    fun baselineState(): SavedNodeDeviceState? = baseline
 
     fun markDevicePowerModified(
         blanked: Boolean,
         brightnessModified: Boolean,
         chargingModified: Boolean
     ) {
-        if (blanked) this.screenBlanked = true
+        if (blanked) this.powerModeBlanked = true
         if (brightnessModified) this.brightnessModified = true
         if (chargingModified) this.chargingModified = true
+    }
+
+    fun markPowerModeBlanked(blanked: Boolean) {
+        powerModeBlanked = blanked
+    }
+
+    fun markBrightnessModified(modified: Boolean) {
+        brightnessModified = modified
+    }
+
+    fun markChargingModified(modified: Boolean) {
+        chargingModified = modified
     }
 
     fun markUinputActive(active: Boolean) {
         uinputActive = active
     }
 
-    fun markMediaProjectionActive(active: Boolean) {
-        mediaProjectionActive = active
+    fun markCapturerActive(active: Boolean) {
+        capturerActive = active
     }
 
     fun planRestoreSteps(): List<RestoreStep> {
         if (!isRestorePending()) {
             return emptyList()
         }
-        val steps = ArrayList<RestoreStep>(7)
+        val steps = ArrayList<RestoreStep>(5)
         if (uinputActive) {
             steps.add(RestoreStep.RELEASE_INPUTS)
             steps.add(RestoreStep.DESTROY_UINPUT)
         }
-        if (sizeModified) {
-            steps.add(RestoreStep.RESTORE_DISPLAY_SIZE)
-        }
-        if (densityModified) {
-            steps.add(RestoreStep.RESTORE_DISPLAY_DENSITY)
-        }
-        if (screenBlanked || brightnessModified) {
+        if (powerModeBlanked || brightnessModified) {
             steps.add(RestoreStep.RESTORE_SCREEN_BLANK_AND_BRIGHTNESS)
         }
         if (chargingModified) {
             steps.add(RestoreStep.RESTORE_CHARGING)
         }
-        if (mediaProjectionActive) {
-            steps.add(RestoreStep.RELEASE_MEDIA_PROJECTION)
+        if (capturerActive) {
+            steps.add(RestoreStep.RELEASE_CAPTURER)
         }
         return steps
     }
 
     fun markRestoreCompleted() {
-        sizeModified = false
-        densityModified = false
-        screenBlanked = false
+        powerModeBlanked = false
         brightnessModified = false
         chargingModified = false
         uinputActive = false
-        mediaProjectionActive = false
+        capturerActive = false
     }
 
     fun isRestorePending(): Boolean {
         return uinputActive ||
-            sizeModified ||
-            densityModified ||
-            screenBlanked ||
+            powerModeBlanked ||
             brightnessModified ||
             chargingModified ||
-            mediaProjectionActive
+            capturerActive
     }
 }

@@ -17,6 +17,7 @@ import kotlin.math.roundToInt
  * - CMD_CREATE_DEVICE (0x01): [0x01][deviceType:u8][width:u16][height:u16] = 6 bytes
  * - CMD_INPUT_EVENT   (0x02): [0x02][deviceType:u8][type:u16][code:u16][value:s32] = 10 bytes
  * - CMD_DESTROY_DEVICE(0x03): [0x03][deviceType:u8] = 2 bytes
+ * - CMD_RELEASE_ALL   (0x04): [0x04] = 1 byte
  * - CMD_SHUTDOWN      (0xFF): [0xFF] = 1 byte
  */
 object UinputProtocol {
@@ -24,6 +25,12 @@ object UinputProtocol {
     const val CMD_CREATE_DEVICE: Byte = 0x01
     const val CMD_INPUT_EVENT: Byte = 0x02
     const val CMD_DESTROY_DEVICE: Byte = 0x03
+    const val CMD_RELEASE_ALL: Byte = 0x04
+    const val CMD_TOUCH_DOWN: Byte = 0x10
+    const val CMD_TOUCH_MOVE: Byte = 0x11
+    const val CMD_TOUCH_UP: Byte = 0x12
+    const val CMD_KEY_EVENT: Byte = 0x13
+    const val CMD_GAMEPAD_EVENT: Byte = 0x14
     const val CMD_SHUTDOWN: Byte = 0xFF.toByte()
 
     const val DEVICE_TOUCH: Byte = 1
@@ -63,8 +70,10 @@ object UinputProtocol {
     // Gamepad button codes
     const val BTN_SOUTH: Int = 0x130 // A (304)
     const val BTN_EAST: Int = 0x131  // B (305)
+    const val BTN_C: Int = 0x132     // C (306)
     const val BTN_NORTH: Int = 0x133 // X (307)
     const val BTN_WEST: Int = 0x134  // Y (308)
+    const val BTN_Z: Int = 0x135     // Z (309)
     const val BTN_TL: Int = 0x136    // L1 (310)
     const val BTN_TR: Int = 0x137    // R1 (311)
     const val BTN_TL2: Int = 0x138   // L2 (312)
@@ -79,6 +88,7 @@ object UinputProtocol {
     const val BTN_DPAD_LEFT: Int = 0x222  // (546)
     const val BTN_DPAD_RIGHT: Int = 0x223 // (547)
 
+    const val MAX_MT_SLOTS = 10
     const val AXIS_RANGE = 32767
 
     data class LinuxInputEvent(
@@ -126,6 +136,10 @@ object UinputProtocol {
         return byteArrayOf(CMD_DESTROY_DEVICE, deviceType)
     }
 
+    fun encodeReleaseAll(): ByteArray {
+        return byteArrayOf(CMD_RELEASE_ALL)
+    }
+
     fun encodeShutdown(): ByteArray {
         return byteArrayOf(CMD_SHUTDOWN)
     }
@@ -170,9 +184,9 @@ object UinputProtocol {
             TouchAction.DOWN, TouchAction.POINTER_DOWN, TouchAction.MOVE -> {
                 val hadPointers = activeSlots.isNotEmpty()
                 for (pointer in packet.pointers) {
-                    val slot = activeSlots.getOrPut(pointer.pointerId) {
-                        allocateSlot(activeSlots.values)
-                    }
+                    val slot = activeSlots[pointer.pointerId]
+                        ?: allocateSlot(activeSlots.values)?.also { activeSlots[pointer.pointerId] = it }
+                        ?: continue
                     val (px, py) = InputCoordinateNormalizer.toDevicePixels(
                         pointer.normalizedX,
                         pointer.normalizedY,
@@ -191,26 +205,33 @@ object UinputProtocol {
                 if (!hadPointers && activeSlots.isNotEmpty()) {
                     events += LinuxInputEvent(DEVICE_TOUCH, EV_KEY, BTN_TOUCH, 1)
                 }
-                events += LinuxInputEvent(DEVICE_TOUCH, EV_SYN, SYN_REPORT, 0)
+                if (events.isNotEmpty()) {
+                    events += LinuxInputEvent(DEVICE_TOUCH, EV_SYN, SYN_REPORT, 0)
+                }
                 return events
             }
         }
     }
 
-    private fun allocateSlot(usedSlots: Collection<Int>): Int {
+    private fun allocateSlot(usedSlots: Collection<Int>): Int? {
         var slot = 0
-        while (usedSlots.contains(slot)) {
+        while (slot < MAX_MT_SLOTS && usedSlots.contains(slot)) {
             slot++
         }
-        return slot
+        return if (slot < MAX_MT_SLOTS) slot else null
     }
 
     fun translateKeyPacket(packet: KeyInputPacket): List<LinuxInputEvent> {
         val linuxKeyCode = mapAndroidKeyToLinuxKey(packet.keyCode)
+        val targetDevice = if (packet.keyCode in 96..110 || linuxKeyCode >= BTN_SOUTH) {
+            DEVICE_GAMEPAD
+        } else {
+            DEVICE_KEYBOARD
+        }
         val value = if (packet.isDown) 1 else 0
         return listOf(
-            LinuxInputEvent(DEVICE_KEYBOARD, EV_KEY, linuxKeyCode, value),
-            LinuxInputEvent(DEVICE_KEYBOARD, EV_SYN, SYN_REPORT, 0)
+            LinuxInputEvent(targetDevice, EV_KEY, linuxKeyCode, value),
+            LinuxInputEvent(targetDevice, EV_SYN, SYN_REPORT, 0)
         )
     }
 
@@ -364,8 +385,10 @@ object UinputProtocol {
             // Gamepad buttons forwarded via KeyEvent fallback
             96 -> BTN_SOUTH
             97 -> BTN_EAST
+            98 -> BTN_C
             99 -> BTN_NORTH
             100 -> BTN_WEST
+            101 -> BTN_Z
             102 -> BTN_TL
             103 -> BTN_TR
             104 -> BTN_TL2

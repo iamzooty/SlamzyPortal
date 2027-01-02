@@ -32,48 +32,124 @@ class SessionAuthAndAllowlistTest {
     }
 
     @Test
-    fun allowlistValidatesSafeOperationsAndBuildsCommandSpecs() {
-        val sizeSpec = RootCommandAllowlist.buildCommandSpec(
-            ValidatedRootOperation.SetDisplaySize(1920, 1080)
+    fun allowlistValidatesSafeOperationsIncludingMediaTekSysfsAndDaemonProcess() {
+        val idSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.VerifyRootIdentity
         ).getOrThrow()
-        assertEquals(listOf("wm", "size", "1920x1080"), sizeSpec.argv)
-        assertEquals(null, sizeSpec.stdinInput)
+        assertEquals(listOf("id", "-u"), idSpec.argv)
 
-        val densitySpec = RootCommandAllowlist.buildCommandSpec(
-            ValidatedRootOperation.SetDisplayDensity(420)
+        val uinputSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.CheckUinputNode
         ).getOrThrow()
-        assertEquals(listOf("wm", "density", "420"), densitySpec.argv)
+        assertEquals(listOf("test", "-c", "/dev/uinput"), uinputSpec.argv)
 
-        val queryDensitySpec = RootCommandAllowlist.buildCommandSpec(
-            ValidatedRootOperation.QueryDisplayDensity
+        val grantSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.GrantAppPermission(
+                packageName = "com.slamzy.portal.node",
+                permission = "android.permission.RECORD_AUDIO"
+            )
         ).getOrThrow()
-        assertEquals(listOf("wm", "density"), queryDensitySpec.argv)
-        assertEquals(null, queryDensitySpec.stdinInput)
+        assertEquals(
+            listOf("pm", "grant", "com.slamzy.portal.node", "android.permission.RECORD_AUDIO"),
+            grantSpec.argv
+        )
 
-        val sysfsSpec = RootCommandAllowlist.buildCommandSpec(
+        val usbSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.SetUsbFunction("rndis,adb")
+        ).getOrThrow()
+        assertEquals(listOf("svc", "usb", "setFunctions", "rndis,adb"), usbSpec.argv)
+
+        val daemonSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.StartDaemonAppProcess(
+                apkPath = "/data/app/~~abc==/com.slamzy.portal.node-xyz/base.apk",
+                nativeLibDir = "/data/app/~~abc==/com.slamzy.portal.node-xyz/lib/arm64",
+                dataDir = "/data/user/0/com.slamzy.portal.node"
+            )
+        ).getOrThrow()
+        assertEquals("/system/bin/app_process64", daemonSpec.argv[0])
+        assertTrue(daemonSpec.argv.contains("com.slamzy.portal.node.daemon.SlamzyDaemonMain"))
+
+        val killSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.KillDaemonProcess
+        ).getOrThrow()
+        assertEquals(listOf("pkill", "-f", "SlamzyDaemonMain"), killSpec.argv)
+
+        val mtkChargerSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.WriteSysfsControl(
+                kind = DeviceInterfaceKind.CHARGING_CONTROL,
+                path = "/sys/class/power_supply/mtk-master-charger/charging_enabled",
+                value = "0"
+            )
+        ).getOrThrow()
+        assertEquals(
+            listOf("tee", "/sys/class/power_supply/mtk-master-charger/charging_enabled"),
+            mtkChargerSpec.argv
+        )
+        assertEquals("0", mtkChargerSpec.stdinInput)
+
+        val genericChargerSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.WriteSysfsControl(
+                kind = DeviceInterfaceKind.CHARGING_CONTROL,
+                path = "/sys/class/power_supply/charger/input_suspend",
+                value = "1"
+            )
+        ).getOrThrow()
+        assertEquals(listOf("tee", "/sys/class/power_supply/charger/input_suspend"), genericChargerSpec.argv)
+
+        val backlightSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.WriteSysfsControl(
                 kind = DeviceInterfaceKind.BACKLIGHT,
                 path = "/sys/class/leds/lcd-backlight/brightness",
                 value = "0"
             )
         ).getOrThrow()
-        assertEquals(listOf("tee", "/sys/class/leds/lcd-backlight/brightness"), sysfsSpec.argv)
-        assertEquals("0", sysfsSpec.stdinInput)
+        assertEquals(listOf("tee", "/sys/class/leds/lcd-backlight/brightness"), backlightSpec.argv)
+        assertEquals("0", backlightSpec.stdinInput)
     }
 
     @Test
-    fun allowlistRejectsOutOfRangeValuesAndTraversalAndShellInjection() {
-        assertTrue(
-            RootCommandAllowlist.validate(ValidatedRootOperation.SetDisplaySize(100, 1080)).isFailure
-        )
-        assertTrue(
-            RootCommandAllowlist.validate(ValidatedRootOperation.SetDisplaySize(8192, 1080)).isFailure
-        )
-        assertTrue(
-            RootCommandAllowlist.validate(ValidatedRootOperation.SetDisplayDensity(80)).isFailure
-        )
+    fun allowlistRejectsWmDisplayMutationTraversalAndShellInjection() {
+        for (forbiddenOp in listOf(
+            "set_display_size",
+            "reset_display_size",
+            "set_display_density",
+            "reset_display_density",
+            "query_display_config",
+            "query_display_density",
+            "wm"
+        )) {
+            assertTrue(
+                "Expected forbidden display mutation '$forbiddenOp' to be rejected",
+                RootCommandAllowlist.parseAndValidateNamedOperation(
+                    opName = forbiddenOp,
+                    params = mapOf("width" to "1280", "height" to "720", "dpi" to "320"),
+                    authenticated = true
+                ).isFailure
+            )
+        }
+
         assertTrue(
             RootCommandAllowlist.validate(ValidatedRootOperation.SetScreenBrightness(300)).isFailure
+        )
+        assertTrue(
+            RootCommandAllowlist.validate(ValidatedRootOperation.SetUsbFunction("adb;id")).isFailure
+        )
+        assertTrue(
+            RootCommandAllowlist.validate(ValidatedRootOperation.SetUsbFunction("diag")).isFailure
+        )
+        assertTrue(
+            RootCommandAllowlist.validate(
+                ValidatedRootOperation.GrantAppPermission("com.evil.app", "android.permission.RECORD_AUDIO")
+            ).isFailure
+        )
+        assertTrue(
+            RootCommandAllowlist.validate(
+                ValidatedRootOperation.StartDaemonAppProcess(
+                    apkPath = "/sdcard/evil.apk",
+                    nativeLibDir = "/data/local/tmp/lib",
+                    dataDir = "/data/user/0/com.slamzy.portal.node"
+                )
+            ).isFailure
         )
         assertTrue(
             RootCommandAllowlist.validate(
@@ -107,8 +183,8 @@ class SessionAuthAndAllowlistTest {
     @Test
     fun namedOperationRejectsUnauthenticatedShellAndMetacharacters() {
         val unauth = RootCommandAllowlist.parseAndValidateNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1280", "height" to "720"),
+            opName = "set_charging_enabled",
+            params = mapOf("enabled" to "false"),
             authenticated = false
         )
         assertTrue(unauth.isFailure)
@@ -123,18 +199,18 @@ class SessionAuthAndAllowlistTest {
         }
 
         val injection = RootCommandAllowlist.parseAndValidateNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1280;id", "height" to "720"),
+            opName = "set_screen_brightness",
+            params = mapOf("level" to "120;id"),
             authenticated = true
         )
         assertTrue(injection.isFailure)
 
         val valid = RootCommandAllowlist.parseAndValidateNamedOperation(
-            opName = "set_display_size",
-            params = mapOf("width" to "1280", "height" to "720"),
+            opName = "set_charging_enabled",
+            params = mapOf("enabled" to "false"),
             authenticated = true
         )
         assertTrue(valid.isSuccess)
-        assertEquals(ValidatedRootOperation.SetDisplaySize(1280, 720), valid.getOrThrow())
+        assertEquals(ValidatedRootOperation.SetChargingEnabled(false), valid.getOrThrow())
     }
 }

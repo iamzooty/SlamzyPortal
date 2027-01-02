@@ -1,5 +1,7 @@
 package com.slamzy.portal.core.display
 
+import kotlin.math.roundToInt
+
 enum class VideoCodec(val mimeType: String, val wireId: Byte) {
     H264("video/avc", 1),
     H265("video/hevc", 2);
@@ -9,28 +11,111 @@ enum class VideoCodec(val mimeType: String, val wireId: Byte) {
     }
 }
 
-enum class StreamQualityPreset(
+enum class CaptureMode(val wireId: Byte) {
+    MIRROR(1),
+    VIRTUAL_DISPLAY(2);
+
+    companion object {
+        fun fromWireId(id: Byte): CaptureMode? = values().firstOrNull { it.wireId == id }
+    }
+}
+
+enum class CodecPreference(val wireId: Byte) {
+    AUTO(0),
+    H265(1),
+    H264(2);
+
+    companion object {
+        fun fromWireId(id: Byte): CodecPreference? = values().firstOrNull { it.wireId == id }
+    }
+}
+
+data class CodecCapabilityRange(
     val maxWidth: Int,
     val maxHeight: Int,
-    val targetFps: Int,
-    val targetBitrateBps: Int
+    val widthAlignment: Int = 16,
+    val heightAlignment: Int = 16,
+    val maxFpsAtDefault: Int = 60,
+    val fpsLimitsByHeight: Map<Int, Int> = emptyMap()
 ) {
-    HD_60(1280, 720, 60, 8_000_000),
-    FHD_60(1920, 1080, 60, 14_000_000),
-    FHD_90(1920, 1080, 90, 18_000_000),
-    FHD_120(1920, 1080, 120, 22_000_000)
+    fun maxFpsFor(width: Int, height: Int): Int {
+        if (width <= 0 || height <= 0) {
+            return maxFpsAtDefault.coerceAtLeast(1)
+        }
+        if (fpsLimitsByHeight.isEmpty()) {
+            return maxFpsAtDefault.coerceAtLeast(1)
+        }
+        fpsLimitsByHeight[height]?.let { return it.coerceAtLeast(1) }
+        val shortEdge = minOf(width, height)
+        fpsLimitsByHeight[shortEdge]?.let { return it.coerceAtLeast(1) }
+
+        val sortedKeys = fpsLimitsByHeight.keys.sorted()
+        val ceilingKey = sortedKeys.firstOrNull { it >= shortEdge } ?: sortedKeys.lastOrNull()
+        val matched = if (ceilingKey != null) fpsLimitsByHeight[ceilingKey] else null
+        return (matched ?: maxFpsAtDefault).coerceAtLeast(1)
+    }
+
+    fun isSizeSupported(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        val capLong = maxOf(maxWidth, maxHeight)
+        val capShort = minOf(maxWidth, maxHeight)
+        val wLong = maxOf(width, height)
+        val wShort = minOf(width, height)
+        return wLong <= capLong && wShort <= capShort
+    }
 }
+
+data class StreamSettings(
+    val resolutionScale: Float = 1.0f,
+    val maxShortEdgePx: Int = 0,
+    val fpsLimit: Int = 0,
+    val codecPreference: CodecPreference = CodecPreference.AUTO,
+    val bitrateBps: Int = 0,
+    val audioEnabled: Boolean = true,
+    val blankNodeScreen: Boolean = false,
+    val disableNodeCharging: Boolean = false,
+    val captureMode: CaptureMode = CaptureMode.MIRROR
+)
 
 data class DisplayProfile(
     val widthPx: Int,
     val heightPx: Int,
     val densityDpi: Int,
-    val refreshRateHz: Int,
+    val maxRefreshRateHz: Int,
     val supportedCodecs: Set<VideoCodec>,
-    val maxDecodeWidth: Int,
-    val maxDecodeHeight: Int,
-    val maxDecodeFps: Int
-)
+    val decoderCapabilities: Map<VideoCodec, CodecCapabilityRange> = emptyMap(),
+    val maxDecodeWidth: Int = 1920,
+    val maxDecodeHeight: Int = 1080,
+    val maxDecodeFps: Int = maxRefreshRateHz
+) {
+    fun decoderCapabilitiesFor(codec: VideoCodec): CodecCapabilityRange {
+        return decoderCapabilities[codec]
+            ?: CodecCapabilityRange(
+                maxWidth = maxDecodeWidth,
+                maxHeight = maxDecodeHeight,
+                widthAlignment = 16,
+                heightAlignment = 16,
+                maxFpsAtDefault = maxDecodeFps
+            )
+    }
+}
+
+data class NodeDisplayCapabilities(
+    val nativeWidthPx: Int,
+    val nativeHeightPx: Int,
+    val densityDpi: Int,
+    val physicalRefreshRateHz: Int,
+    val supportedCodecs: Set<VideoCodec>,
+    val encoderCapabilities: Map<VideoCodec, CodecCapabilityRange>,
+    val audioCaptureAvailable: Boolean = true,
+    val uinputAvailable: Boolean = true
+) {
+    fun encoderCapabilitiesFor(codec: VideoCodec): CodecCapabilityRange {
+        return encoderCapabilities[codec]
+            ?: encoderCapabilities.values.firstOrNull()
+            ?: CodecCapabilityRange(maxWidth = 1920, maxHeight = 1080)
+    }
+}
 
 data class DisplayNegotiationResult(
     val streamWidth: Int,
@@ -38,55 +123,131 @@ data class DisplayNegotiationResult(
     val targetFps: Int,
     val bitrateBps: Int,
     val codec: VideoCodec,
-    val applyNodeScaling: Boolean,
-    val nodeTargetWidth: Int?,
-    val nodeTargetHeight: Int?,
-    val nodeTargetDensityDpi: Int?
+    val captureMode: CaptureMode = CaptureMode.MIRROR,
+    val audioEnabled: Boolean = true,
+    val blankNodeScreen: Boolean = false,
+    val disableNodeCharging: Boolean = false,
+    val hostMaxRefreshRateHz: Int = targetFps,
+    val hostDecoderMaxFps: Int = targetFps,
+    val nodeEncoderMaxFps: Int = targetFps,
+    val nodePhysicalRefreshRateHz: Int = 60,
+    val nodeNativeWidthPx: Int = streamWidth,
+    val nodeNativeHeightPx: Int = streamHeight
 )
 
 object DisplayNegotiator {
-    private const val MIN_DIMENSION_PX = 320
-    private const val MIN_FPS = 30
+    private const val MIN_SHORT_EDGE_PX = 320
+    private const val MIN_FPS = 15
+    private const val MACROBLOCK_ALIGNMENT = 16
 
     fun negotiate(
         hostProfile: DisplayProfile,
-        requestedPreset: StreamQualityPreset,
-        preferH265: Boolean,
-        allowNodeDisplayScaling: Boolean
+        nodeCaps: NodeDisplayCapabilities,
+        settings: StreamSettings = StreamSettings()
     ): DisplayNegotiationResult {
-        val codec = if (preferH265 && VideoCodec.H265 in hostProfile.supportedCodecs) {
-            VideoCodec.H265
-        } else {
-            VideoCodec.H264
+        val commonCodecs = hostProfile.supportedCodecs.intersect(nodeCaps.supportedCodecs)
+        val codec = when (settings.codecPreference) {
+            CodecPreference.H265 -> when {
+                VideoCodec.H265 in commonCodecs -> VideoCodec.H265
+                VideoCodec.H264 in commonCodecs -> VideoCodec.H264
+                else -> nodeCaps.supportedCodecs.firstOrNull()
+                    ?: hostProfile.supportedCodecs.firstOrNull()
+                    ?: VideoCodec.H264
+            }
+            CodecPreference.H264 -> when {
+                VideoCodec.H264 in commonCodecs -> VideoCodec.H264
+                VideoCodec.H265 in commonCodecs -> VideoCodec.H265
+                else -> nodeCaps.supportedCodecs.firstOrNull()
+                    ?: hostProfile.supportedCodecs.firstOrNull()
+                    ?: VideoCodec.H264
+            }
+            CodecPreference.AUTO -> when {
+                VideoCodec.H265 in commonCodecs -> VideoCodec.H265
+                VideoCodec.H264 in commonCodecs -> VideoCodec.H264
+                else -> commonCodecs.firstOrNull()
+                    ?: nodeCaps.supportedCodecs.firstOrNull()
+                    ?: hostProfile.supportedCodecs.firstOrNull()
+                    ?: VideoCodec.H264
+            }
         }
 
-        val effectiveHostWidth = maxOf(hostProfile.widthPx, hostProfile.heightPx)
-        val effectiveHostHeight = minOf(hostProfile.widthPx, hostProfile.heightPx)
-        val effectiveDecodeWidth = maxOf(hostProfile.maxDecodeWidth, hostProfile.maxDecodeHeight)
-        val effectiveDecodeHeight = minOf(hostProfile.maxDecodeWidth, hostProfile.maxDecodeHeight)
+        val nodeW = nodeCaps.nativeWidthPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        val nodeH = nodeCaps.nativeHeightPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
 
-        val rawWidth = minOf(requestedPreset.maxWidth, effectiveHostWidth, effectiveDecodeWidth)
-        val rawHeight = minOf(requestedPreset.maxHeight, effectiveHostHeight, effectiveDecodeHeight)
+        val scale = (if (settings.resolutionScale.isFinite()) settings.resolutionScale else 1.0f)
+            .coerceIn(0.25f, 1.0f)
+        var w = nodeW.toFloat() * scale
+        var h = nodeH.toFloat() * scale
 
-        val streamWidth = alignEven(rawWidth.coerceAtLeast(MIN_DIMENSION_PX))
-        val streamHeight = alignEven(rawHeight.coerceAtLeast(MIN_DIMENSION_PX))
+        if (settings.maxShortEdgePx > 0) {
+            val currentShort = minOf(w, h)
+            if (currentShort > settings.maxShortEdgePx.toFloat()) {
+                val capRatio = settings.maxShortEdgePx.toFloat() / currentShort
+                w *= capRatio
+                h *= capRatio
+            }
+        }
 
-        val targetFps = minOf(
-            requestedPreset.targetFps,
-            hostProfile.refreshRateHz.coerceAtLeast(MIN_FPS),
-            hostProfile.maxDecodeFps.coerceAtLeast(MIN_FPS)
-        ).coerceAtLeast(MIN_FPS)
+        val nodeEncCaps = nodeCaps.encoderCapabilitiesFor(codec)
+        val hostDecCaps = hostProfile.decoderCapabilitiesFor(codec)
 
-        val requestedPixels = (requestedPreset.maxWidth.toDouble() * requestedPreset.maxHeight.toDouble())
-            .coerceAtLeast(1.0)
-        val negotiatedPixels = streamWidth.toDouble() * streamHeight.toDouble()
-        val pixelScale = (negotiatedPixels / requestedPixels).coerceIn(0.25, 1.0)
-        val fpsScale = (targetFps.toDouble() / requestedPreset.targetFps.toDouble()).coerceIn(0.25, 1.0)
-        val bitrateBps = (requestedPreset.targetBitrateBps * pixelScale * fpsScale)
-            .toInt()
-            .coerceIn(2_000_000, requestedPreset.targetBitrateBps)
+        val capLong = minOf(
+            maxOf(nodeEncCaps.maxWidth, nodeEncCaps.maxHeight),
+            maxOf(hostDecCaps.maxWidth, hostDecCaps.maxHeight)
+        ).coerceAtLeast(MIN_SHORT_EDGE_PX)
+        val capShort = minOf(
+            minOf(nodeEncCaps.maxWidth, nodeEncCaps.maxHeight),
+            minOf(hostDecCaps.maxWidth, hostDecCaps.maxHeight)
+        ).coerceAtLeast(MIN_SHORT_EDGE_PX)
 
-        val clampedDpi = hostProfile.densityDpi.coerceIn(120, 640)
+        val (boundW, boundH) = if (nodeW >= nodeH) capLong to capShort else capShort to capLong
+        if (w > boundW.toFloat() || h > boundH.toFloat()) {
+            val clampScale = minOf(boundW.toFloat() / w, boundH.toFloat() / h)
+            w *= clampScale
+            h *= clampScale
+        }
+
+        val minEdge = minOf(w, h)
+        if (minEdge < MIN_SHORT_EDGE_PX.toFloat() && minEdge > 0f) {
+            val minScale = MIN_SHORT_EDGE_PX.toFloat() / minEdge
+            w *= minScale
+            h *= minScale
+        }
+
+        val alignW = lcm(
+            MACROBLOCK_ALIGNMENT,
+            maxOf(nodeEncCaps.widthAlignment, hostDecCaps.widthAlignment, 2)
+        )
+        val alignH = lcm(
+            MACROBLOCK_ALIGNMENT,
+            maxOf(nodeEncCaps.heightAlignment, hostDecCaps.heightAlignment, 2)
+        )
+
+        val effectiveMaxW = maxOf(boundW, MIN_SHORT_EDGE_PX)
+        val effectiveMaxH = maxOf(boundH, MIN_SHORT_EDGE_PX)
+        val streamWidth = alignDimension(w, alignW, MIN_SHORT_EDGE_PX, effectiveMaxW)
+        val streamHeight = alignDimension(h, alignH, MIN_SHORT_EDGE_PX, effectiveMaxH)
+
+        val hostRefreshHz = hostProfile.maxRefreshRateHz.coerceAtLeast(MIN_FPS)
+        val hostDecoderMaxFps = hostDecCaps.maxFpsFor(streamWidth, streamHeight).coerceAtLeast(MIN_FPS)
+        val hostMaxFps = minOf(hostRefreshHz, hostDecoderMaxFps)
+        val nodeEncoderMaxFps = nodeEncCaps.maxFpsFor(streamWidth, streamHeight).coerceAtLeast(MIN_FPS)
+        val maxNegotiableFps = minOf(hostMaxFps, nodeEncoderMaxFps).coerceAtLeast(MIN_FPS)
+
+        val targetFps = if (settings.fpsLimit <= 0) {
+            maxNegotiableFps
+        } else {
+            minOf(settings.fpsLimit, maxNegotiableFps).coerceAtLeast(MIN_FPS)
+        }
+
+        val bitrateBps = if (settings.bitrateBps > 0) {
+            settings.bitrateBps.coerceIn(1_000_000, 60_000_000)
+        } else {
+            val bppFactor = if (codec == VideoCodec.H265) 0.08 else 0.12
+            (streamWidth.toDouble() * streamHeight.toDouble() * targetFps.toDouble() * bppFactor)
+                .coerceIn(2_000_000.0, 50_000_000.0)
+                .toInt()
+        }
 
         return DisplayNegotiationResult(
             streamWidth = streamWidth,
@@ -94,17 +255,35 @@ object DisplayNegotiator {
             targetFps = targetFps,
             bitrateBps = bitrateBps,
             codec = codec,
-            applyNodeScaling = allowNodeDisplayScaling,
-            nodeTargetWidth = if (allowNodeDisplayScaling) streamWidth else null,
-            nodeTargetHeight = if (allowNodeDisplayScaling) streamHeight else null,
-            nodeTargetDensityDpi = if (allowNodeDisplayScaling) clampedDpi else null
+            captureMode = settings.captureMode,
+            audioEnabled = settings.audioEnabled && nodeCaps.audioCaptureAvailable,
+            blankNodeScreen = settings.blankNodeScreen,
+            disableNodeCharging = settings.disableNodeCharging,
+            hostMaxRefreshRateHz = hostRefreshHz,
+            hostDecoderMaxFps = hostDecoderMaxFps,
+            nodeEncoderMaxFps = nodeEncoderMaxFps,
+            nodePhysicalRefreshRateHz = nodeCaps.physicalRefreshRateHz,
+            nodeNativeWidthPx = nodeCaps.nativeWidthPx,
+            nodeNativeHeightPx = nodeCaps.nativeHeightPx
         )
     }
 
-    private fun alignEven(value: Int): Int {
-        val even = value and 1.inv()
-        return if (even >= 2) even else 2
+    private fun alignDimension(value: Float, alignment: Int, minPx: Int, maxPx: Int): Int {
+        val step = alignment.coerceAtLeast(2)
+        val rounded = (value / step).roundToInt() * step
+        val clampedMax = (maxPx / step) * step
+        val clampedMin = ((minPx + step - 1) / step) * step
+        val effectiveMax = maxOf(clampedMax, clampedMin)
+        return rounded.coerceIn(clampedMin, effectiveMax)
     }
+
+    private fun lcm(a: Int, b: Int): Int {
+        val safeA = a.coerceAtLeast(1)
+        val safeB = b.coerceAtLeast(1)
+        return (safeA / gcd(safeA, safeB)) * safeB
+    }
+
+    private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
 }
 
 data class ViewportRect(
