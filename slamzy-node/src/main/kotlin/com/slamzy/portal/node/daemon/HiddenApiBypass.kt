@@ -49,7 +49,7 @@ object HiddenApiBypass {
             val getDeclaredMethod = Class::class.java.getDeclaredMethod(
                 "getDeclaredMethod",
                 String::class.java,
-                Array<Class<*>>::class.java
+                emptyArray<Class<*>>().javaClass
             )
             val vmRuntimeClass = forName.invoke(null, "dalvik.system.VMRuntime") as Class<*>
             val getRuntime = getDeclaredMethod.invoke(

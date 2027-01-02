@@ -57,8 +57,10 @@ class AudioCapturePipeline(
                 .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(minBuf)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context != null) {
-                runCatching { builder.setContext(context) }
+            context?.let { ctx ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { builder.setContext(ctx) }
+                }
             }
             builder.build()
         } catch (t: Throwable) {
@@ -161,8 +163,10 @@ class AudioCapturePipeline(
                     .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(minBuf)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && context != null) {
-                    runCatching { builder.setContext(context) }
+                context?.let { ctx ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        runCatching { builder.setContext(ctx) }
+                    }
                 }
                 val probe = builder.build()
                 val ok = probe.state == AudioRecord.STATE_INITIALIZED

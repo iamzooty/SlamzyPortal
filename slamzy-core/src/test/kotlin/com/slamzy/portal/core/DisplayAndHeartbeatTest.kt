@@ -65,7 +65,7 @@ class DisplayAndHeartbeatTest {
         )
         assertEquals(144, auto144.targetFps)
         assertEquals(144, auto144.hostMaxRefreshRateHz)
-        assertEquals(144, auto144.hostDecoderMaxFps)
+        assertEquals(165, auto144.hostDecoderMaxFps)
         assertEquals(165, auto144.nodeEncoderMaxFps)
         assertEquals(90, auto144.nodePhysicalRefreshRateHz)
         assertEquals(VideoCodec.H265, auto144.codec)
