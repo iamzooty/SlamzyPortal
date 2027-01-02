@@ -87,6 +87,11 @@ class SocketTransportChannel(
             val socket = Socket()
             socket.tcpNoDelay = true
             socket.soTimeout = 0
+            runCatching {
+                socket.sendBufferSize = 256 * 1024
+                socket.receiveBufferSize = 256 * 1024
+                socket.trafficClass = 0x10 // IPTOS_LOWDELAY
+            }
             socket.connect(InetSocketAddress(host, port), timeoutMs)
             return SocketTransportChannel(mode, socket)
         }

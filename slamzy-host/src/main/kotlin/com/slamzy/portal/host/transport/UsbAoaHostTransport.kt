@@ -271,27 +271,14 @@ class UsbAoaHostTransport(
                 "(IN=0x${inEp!!.address.toString(16)} OUT=0x${outEp!!.address.toString(16)})"
         )
 
-        // Send 4-byte Host-first ready magic ("SLMZ") so Node's /dev/usb_accessory knows
-        // the bulk pipe is claimed and ready before Node writes AUTH_CHALLENGE.
-        val readyMagic = byteArrayOf(0x53, 0x4C, 0x4D, 0x5A)
-        var syncSent = false
-        for (attempt in 1..6) {
-            val written = conn.bulkTransfer(outEp, readyMagic, readyMagic.size, 800)
-            if (written == readyMagic.size) {
-                syncSent = true
-                break
-            }
-            Thread.sleep(200L)
-        }
-        onLog("USB: AOA ready magic sent=$syncSent")
-
         return UsbAoaBulkChannel(
             context = context,
             device = device,
             connection = conn,
             usbInterface = intf,
             inEndpoint = inEp,
-            outEndpoint = outEp
+            outEndpoint = outEp,
+            onLog = onLog
         )
     }
 
@@ -301,13 +288,16 @@ class UsbAoaHostTransport(
         private val connection: UsbDeviceConnection,
         private val usbInterface: UsbInterface,
         private val inEndpoint: UsbEndpoint,
-        private val outEndpoint: UsbEndpoint
+        private val outEndpoint: UsbEndpoint,
+        private val onLog: (String) -> Unit
     ) : TransportChannel {
 
         override val mode: TransportMode = TransportMode.USB_AOA
 
         private val sendMutex = Mutex()
         private val recvMutex = Mutex()
+        private val firstInboundReceived = java.util.concurrent.atomic.AtomicBoolean(false)
+        private var readySyncThread: Thread? = null
 
         @Volatile
         private var closed = false
@@ -345,6 +335,7 @@ class UsbAoaHostTransport(
                     while (!closed && !Thread.currentThread().isInterrupted) {
                         n = connection.bulkTransfer(inEndpoint, transferBuf, transferBuf.size, 300)
                         if (n > 0) {
+                            firstInboundReceived.set(true)
                             pos = 0
                             limit = n
                             break
@@ -367,6 +358,32 @@ class UsbAoaHostTransport(
                 IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
                 ContextCompat.RECEIVER_EXPORTED
             )
+            // Periodically emit 4-byte Host-first ready magic ("SLMZ") until Node replies with
+            // its first inbound bytes (AUTH_CHALLENGE), preventing any timing deadlock regardless
+            // of how long Node takes to open /dev/usb_accessory after ACCESSORY=START.
+            val sync = Thread({
+                val readyMagic = byteArrayOf(0x53, 0x4C, 0x4D, 0x5A)
+                var sentCount = 0
+                val deadline = System.currentTimeMillis() + 14_000L
+                while (!closed && !firstInboundReceived.get() && System.currentTimeMillis() < deadline) {
+                    val written = runCatching {
+                        connection.bulkTransfer(outEndpoint, readyMagic, readyMagic.size, 500)
+                    }.getOrDefault(-1)
+                    if (written == readyMagic.size) {
+                        sentCount++
+                        if (sentCount == 1) {
+                            onLog("USB: AOA ready magic ('SLMZ') sent; awaiting Node AUTH_CHALLENGE...")
+                        }
+                    }
+                    try {
+                        Thread.sleep(250L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }, "slamzy-aoa-ready-sync").apply { isDaemon = true }
+            readySyncThread = sync
+            sync.start()
         }
 
         override val isConnected: Boolean
@@ -421,6 +438,9 @@ class UsbAoaHostTransport(
         private fun closeSync() {
             if (closed) return
             closed = true
+            firstInboundReceived.set(true)
+            readySyncThread?.interrupt()
+            readySyncThread = null
             try {
                 context.unregisterReceiver(detachReceiver)
             } catch (_: Throwable) {

@@ -4,6 +4,8 @@ import android.os.Build
 import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportChannel
 import com.slamzy.portal.core.transport.TransportMode
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -154,11 +156,16 @@ class NodeUnifiedTcpTransport(
                 while (running.get()) {
                     val socket = ss.accept()
                     socket.tcpNoDelay = true
+                    runCatching {
+                        socket.sendBufferSize = 256 * 1024
+                        socket.receiveBufferSize = 256 * 1024
+                        socket.trafficClass = 0x10 // IPTOS_LOWDELAY
+                    }
                     val resolvedMode = resolveTransportMode(socket.localAddress, interfaceNameResolver)
                     val channel = StreamTransportChannel(
                         mode = resolvedMode,
-                        input = socket.getInputStream(),
-                        output = socket.getOutputStream(),
+                        input = BufferedInputStream(socket.getInputStream(), 65536),
+                        output = BufferedOutputStream(socket.getOutputStream(), 65536),
                         closeResources = { runCatching { socket.close() } }
                     )
                     onClientConnected(channel)

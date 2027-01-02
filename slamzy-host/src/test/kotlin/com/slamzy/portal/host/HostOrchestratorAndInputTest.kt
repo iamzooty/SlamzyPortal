@@ -409,8 +409,9 @@ class HostOrchestratorAndInputTest {
         assertEquals(ConnectionState.STREAMING, orchestrator.stateMachine.state)
         assertNotNull(orchestrator.nodeCapabilities)
         assertEquals(90, orchestrator.nodeCapabilities!!.physicalRefreshRateHz)
-        assertEquals(720, negotiation.streamWidth)
-        assertEquals(1616, negotiation.streamHeight)
+        // Virtual display adopts Host's 2400x1080 aspect ratio scaled to Node's 1920x1080 cap -> 1920x864
+        assertEquals(1920, negotiation.streamWidth)
+        assertEquals(864, negotiation.streamHeight)
         assertEquals(144, negotiation.targetFps)
         assertEquals(VideoCodec.H265, negotiation.codec)
         assertEquals(22_000_000, negotiation.bitrateBps)

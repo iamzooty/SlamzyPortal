@@ -29,6 +29,7 @@ sealed class ValidatedRootOperation {
 
     object KillDaemonProcess : ValidatedRootOperation()
     object ExpandStatusBar : ValidatedRootOperation()
+    data class LaunchHomeOnDisplay(val displayId: Int) : ValidatedRootOperation()
     data class WriteSysfsControl(
         val kind: DeviceInterfaceKind,
         val path: String,
@@ -46,6 +47,7 @@ object RootCommandAllowlist {
     private val ALLOWED_USB_FUNCTIONS = setOf(
         "adb",
         "mtp",
+        "ncm",
         "rndis",
         "rndis,adb",
         "accessory",
@@ -160,10 +162,26 @@ object RootCommandAllowlist {
                 }
 
                 is ValidatedRootOperation.KillDaemonProcess ->
-                    listOf("pkill", "-x", "slamzy_node_daemon")
+                    listOf("pkill", "-f", "^slamzy_node_daemon")
 
                 is ValidatedRootOperation.ExpandStatusBar ->
                     listOf("cmd", "statusbar", "expand-notifications")
+
+                is ValidatedRootOperation.LaunchHomeOnDisplay -> {
+                    require(op.displayId in 0..64) {
+                        "Invalid displayId ${op.displayId}"
+                    }
+                    listOf(
+                        "am",
+                        "start",
+                        "--display",
+                        op.displayId.toString(),
+                        "-a",
+                        "android.intent.action.MAIN",
+                        "-c",
+                        "android.intent.category.HOME"
+                    )
+                }
 
                 is ValidatedRootOperation.WriteSysfsControl -> {
                     validateSysfsWrite(op.kind, op.path, op.value)
@@ -247,6 +265,11 @@ object RootCommandAllowlist {
                 }
                 "kill_daemon_process" -> ValidatedRootOperation.KillDaemonProcess
                 "expand_status_bar" -> ValidatedRootOperation.ExpandStatusBar
+                "launch_home_on_display" -> {
+                    val displayId = params["displayId"]?.toIntOrNull()
+                        ?: throw IllegalArgumentException("Invalid or missing 'displayId'")
+                    ValidatedRootOperation.LaunchHomeOnDisplay(displayId)
+                }
                 "write_sysfs_control" -> {
                     val kindRaw = params["kind"] ?: throw IllegalArgumentException("Missing 'kind' param")
                     val kind = parseInterfaceKind(kindRaw)

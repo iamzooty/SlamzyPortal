@@ -71,6 +71,10 @@ class VideoEncoderPipeline(
     var activeEncoderName: String = "unknown"
         private set
 
+    @Volatile
+    var activeLowLatency: Boolean = false
+        private set
+
     private data class EncoderAttempt(
         val targetCodec: VideoCodec,
         val w: Int,
@@ -89,24 +93,35 @@ class VideoEncoderPipeline(
         val safeH = minOf(alignedH, 1280)
 
         val attempts = listOf(
+            // 1. Ideal: CBR + low-latency + operating rate
             EncoderAttempt(
                 codec, alignedW, alignedH, fps, bitrateBps,
                 bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
                 lowLatency = true,
                 operatingRate = true
             ),
+            // 2. MediaTek-friendly: omit BITRATE_MODE (vendor XML often omits CBR) while keeping KEY_LOW_LATENCY=1
+            EncoderAttempt(
+                codec, alignedW, alignedH, fps, bitrateBps,
+                bitrateMode = null,
+                lowLatency = true,
+                operatingRate = true
+            ),
+            // 3. VBR + operating rate
             EncoderAttempt(
                 codec, alignedW, alignedH, fps, bitrateBps,
                 bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
                 lowLatency = false,
                 operatingRate = true
             ),
+            // 4. Safe 60fps default
             EncoderAttempt(
                 codec, alignedW, alignedH, fps.coerceAtMost(60), bitrateBps,
                 bitrateMode = null,
                 lowLatency = false,
                 operatingRate = false
             ),
+            // 5. Ultimate H.264 60fps fallback
             EncoderAttempt(
                 VideoCodec.H264, safeW, safeH, fps.coerceAtMost(60), minOf(bitrateBps, 8_000_000),
                 bitrateMode = null,
@@ -136,7 +151,7 @@ class VideoEncoderPipeline(
                     )
                     setInteger(MediaFormat.KEY_BIT_RATE, attempt.targetBitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, attempt.targetFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                     if (attempt.operatingRate) {
@@ -161,6 +176,7 @@ class VideoEncoderPipeline(
                 activeFps = attempt.targetFps
                 activeCodec = attempt.targetCodec
                 activeEncoderName = selectedName ?: candidate.name
+                activeLowLatency = attempt.lowLatency
                 break
             } catch (t: Throwable) {
                 lastError = t
@@ -286,6 +302,30 @@ class VideoEncoderPipeline(
 
     private fun emitVideoPayload(payload: ByteArray, flags: Byte, timestampUs: Long) {
         val frameId = frameIdCounter.incrementAndGet()
+        if (payload.size <= PortalProtocol.MAX_ASSEMBLED_FRAME_BYTES) {
+            // Emit each encoded NAL unit as a single atomic PortalFrame (transport channels handle
+            // 16 KB USB bulk chunking underneath), preventing mid-frame fragment drops and syscall churn.
+            val seq = sequenceCounter.incrementAndGet()
+            val singleFlags = (
+                flags.toInt() or
+                    PortalProtocol.FLAG_FRAG_START.toInt() or
+                    PortalProtocol.FLAG_FRAG_END.toInt()
+                ).toByte()
+            onEncodedFrame(
+                PortalFrame(
+                    opcode = PortalOpcode.VIDEO_NAL_UNIT,
+                    channel = PortalChannel.VIDEO,
+                    flags = singleFlags,
+                    sequence = seq,
+                    frameId = frameId,
+                    fragIndex = 0,
+                    fragCount = 1,
+                    timestampUs = timestampUs,
+                    payload = payload
+                )
+            )
+            return
+        }
         val baseSeq = sequenceCounter.get()
         val fragments = fragmenter.fragment(
             opcode = PortalOpcode.VIDEO_NAL_UNIT,

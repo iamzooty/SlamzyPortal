@@ -1,6 +1,7 @@
 package com.slamzy.portal.node.capture
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -40,6 +41,10 @@ class HeadlessDisplayCapturer(
     private var displayListenerRegistered = false
     private var lastKnownMetrics: NodeDisplayMetrics? = null
     private var currentCaptureMode: CaptureMode = CaptureMode.MIRROR
+
+    @Volatile
+    var activeDisplayId: Int = Display.DEFAULT_DISPLAY
+        private set
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -146,12 +151,14 @@ class HeadlessDisplayCapturer(
         mode: CaptureMode,
         surface: Surface,
         streamWidth: Int,
-        streamHeight: Int
+        streamHeight: Int,
+        targetDensityDpi: Int? = null
     ): Result<CaptureMode> {
         stopCapture()
         currentCaptureMode = mode
         val metrics = queryDisplayMetrics()
         lastKnownMetrics = metrics
+        val virtualDpi = (targetDensityDpi ?: metrics.densityDpi).coerceIn(160, 640)
 
         if (mode == CaptureMode.MIRROR) {
             val scRes = startSurfaceControlMirror(
@@ -162,6 +169,7 @@ class HeadlessDisplayCapturer(
                 streamHeight = streamHeight
             )
             if (scRes.isSuccess) {
+                activeDisplayId = Display.DEFAULT_DISPLAY
                 return Result.success(CaptureMode.MIRROR)
             }
             Log.w(
@@ -176,6 +184,7 @@ class HeadlessDisplayCapturer(
                 densityDpi = metrics.densityDpi
             )
             return if (vdRes.isSuccess) {
+                activeDisplayId = virtualDisplay?.display?.displayId ?: Display.DEFAULT_DISPLAY
                 Result.success(CaptureMode.MIRROR)
             } else {
                 Result.failure(
@@ -185,17 +194,22 @@ class HeadlessDisplayCapturer(
             }
         }
 
-        // VIRTUAL_DISPLAY requested: try VirtualDisplay first, and if Android rejects uid=0
-        // systemContext packageName, automatically fall back to SurfaceControl Mirror so we
-        // never deliver a blank screen.
+        // VIRTUAL_DISPLAY requested: create a real Host-sized virtual display using uid=0's
+        // "root" package identity so AppOpsService.checkPackage(0, "root") passes on Android 13+.
         val vdRes = startVirtualDisplay(
             mode = CaptureMode.VIRTUAL_DISPLAY,
             surface = surface,
             width = streamWidth,
             height = streamHeight,
-            densityDpi = metrics.densityDpi
+            densityDpi = virtualDpi
         )
         if (vdRes.isSuccess) {
+            val vdId = virtualDisplay?.display?.displayId ?: Display.DEFAULT_DISPLAY
+            activeDisplayId = vdId
+            Log.i(
+                "SlamzyDaemon",
+                "Host-adopted VirtualDisplay started (displayId=$vdId, ${streamWidth}x${streamHeight}@${virtualDpi}dpi)"
+            )
             return Result.success(CaptureMode.VIRTUAL_DISPLAY)
         }
         Log.w(
@@ -211,6 +225,7 @@ class HeadlessDisplayCapturer(
         )
         return if (scFallback.isSuccess) {
             currentCaptureMode = CaptureMode.MIRROR
+            activeDisplayId = Display.DEFAULT_DISPLAY
             Result.success(CaptureMode.MIRROR)
         } else {
             Result.failure(
@@ -270,6 +285,7 @@ class HeadlessDisplayCapturer(
     }
 
     fun stopCapture() {
+        activeDisplayId = Display.DEFAULT_DISPLAY
         val token = surfaceControlDisplayToken
         surfaceControlDisplayToken = null
         if (token != null) {
@@ -409,23 +425,125 @@ class HeadlessDisplayCapturer(
         height: Int,
         densityDpi: Int
     ): Result<Unit> = runCatching {
-        val dm = context?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            ?: throw IllegalStateException("DisplayManager unavailable")
-        val flags = if (mode == CaptureMode.MIRROR) {
+        val baseContext = context ?: throw IllegalStateException("System Context unavailable")
+        val rootContext = object : ContextWrapper(baseContext) {
+            override fun getPackageName(): String = "root"
+            override fun getOpPackageName(): String = "root"
+        }
+        // VIRTUAL_DISPLAY_FLAG_TRUSTED (1 shl 10) + SUPPORTS_TOUCH (1 shl 6) + DESTROY_CONTENT_ON_REMOVAL (1 shl 8)
+        val trustedFlags = (1 shl 10) or (1 shl 6) or (1 shl 8)
+        val baseFlags = if (mode == CaptureMode.MIRROR) {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR or DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
         } else {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
         }
-        val vd = dm.createVirtualDisplay(
-            "SlamzyPortalVirtualDisplay",
-            width,
-            height,
-            densityDpi,
-            surface,
-            flags
-        ) ?: throw IllegalStateException("DisplayManager.createVirtualDisplay returned null")
-        virtualDisplay = vd
+
+        // Try DisplayManagerGlobal.createVirtualDisplay(Context, MediaProjection, VirtualDisplayConfig, ...)
+        // with rootContext ("root" matches uid=0 in AppOpsService.checkPackage) first.
+        val flagCandidates = if (mode == CaptureMode.VIRTUAL_DISPLAY) {
+            listOf(baseFlags or trustedFlags, baseFlags)
+        } else {
+            listOf(baseFlags)
+        }
+
+        var created: VirtualDisplay? = null
+        var lastError: Throwable? = null
+
+        for (flags in flagCandidates) {
+            try {
+                created = createVirtualDisplayViaGlobal(rootContext, width, height, densityDpi, surface, flags)
+                if (created != null) break
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w("SlamzyDaemon", "DisplayManagerGlobal.createVirtualDisplay(flags=0x${flags.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+
+        if (created == null) {
+            val dm = rootContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                ?: throw (lastError ?: IllegalStateException("DisplayManager unavailable"))
+            for (flags in flagCandidates) {
+                try {
+                    created = dm.createVirtualDisplay(
+                        "SlamzyPortalVirtualDisplay",
+                        width,
+                        height,
+                        densityDpi,
+                        surface,
+                        flags
+                    )
+                    if (created != null) break
+                } catch (t: Throwable) {
+                    lastError = t
+                    Log.w("SlamzyDaemon", "DisplayManager.createVirtualDisplay(flags=0x${flags.toString(16)}) failed: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+        }
+
+        virtualDisplay = created ?: throw (lastError ?: IllegalStateException("createVirtualDisplay returned null"))
+    }
+
+    private fun createVirtualDisplayViaGlobal(
+        rootContext: Context,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        surface: Surface,
+        flags: Int
+    ): VirtualDisplay? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
+        val dmg = dmgClass.getMethod("getInstance").invoke(null) ?: return null
+        val cfgBuilderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
+        val builder = cfgBuilderClass.getConstructor(
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType
+        ).newInstance("SlamzyPortalVirtualDisplay", width, height, densityDpi)
+        cfgBuilderClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+        cfgBuilderClass.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+        val config = cfgBuilderClass.getMethod("build").invoke(builder)
+
+        val mpClass = Class.forName("android.media.projection.MediaProjection")
+        val cbClass = VirtualDisplay.Callback::class.java
+        // Android 13+: createVirtualDisplay(Context, MediaProjection, VirtualDisplayConfig, Callback, Executor)
+        val execMethod = runCatching {
+            dmgClass.getMethod(
+                "createVirtualDisplay",
+                Context::class.java,
+                mpClass,
+                config.javaClass,
+                cbClass,
+                java.util.concurrent.Executor::class.java
+            )
+        }.getOrNull()
+        if (execMethod != null) {
+            return execMethod.invoke(
+                dmg,
+                rootContext,
+                null,
+                config,
+                null,
+                java.util.concurrent.Executor { it.run() }
+            ) as? VirtualDisplay
+        }
+        // Android 11-12: createVirtualDisplay(Context, MediaProjection, VirtualDisplayConfig, Callback, Handler)
+        val handlerMethod = runCatching {
+            dmgClass.getMethod(
+                "createVirtualDisplay",
+                Context::class.java,
+                mpClass,
+                config.javaClass,
+                cbClass,
+                Handler::class.java
+            )
+        }.getOrNull()
+        if (handlerMethod != null) {
+            return handlerMethod.invoke(dmg, rootContext, null, config, null, mainHandler) as? VirtualDisplay
+        }
+        return null
     }
 }

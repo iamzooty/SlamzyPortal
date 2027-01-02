@@ -228,13 +228,45 @@ class DisplayAndHeartbeatTest {
         )
 
         assertEquals(VideoCodec.H264, result.codec)
+        // Virtual display adopts Host 2400x1080 aspect ratio scaled uniformly to 1920x1080 codec cap -> 1920x864
         assertEquals(1920, result.streamWidth)
-        assertEquals(1072, result.streamHeight)
+        assertEquals(864, result.streamHeight)
         assertEquals(25_000_000, result.bitrateBps)
         assertFalse(result.audioEnabled)
         assertTrue(result.blankNodeScreen)
         assertTrue(result.disableNodeCharging)
         assertEquals(CaptureMode.VIRTUAL_DISPLAY, result.captureMode)
+
+        // Verify Virtual Display on a 720x1612 Node adopts a 1080x2400 Host full resolution
+        val lowResNode = NodeDisplayCapabilities(
+            nativeWidthPx = 720,
+            nativeHeightPx = 1612,
+            densityDpi = 320,
+            physicalRefreshRateHz = 90,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            encoderCapabilities = mapOf(
+                VideoCodec.H265 to CodecCapabilityRange(maxWidth = 2560, maxHeight = 1440, maxFpsAtDefault = 64)
+            )
+        )
+        val fhdHost = DisplayProfile(
+            widthPx = 1080,
+            heightPx = 2400,
+            densityDpi = 440,
+            maxRefreshRateHz = 120,
+            supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
+            decoderCapabilities = mapOf(
+                VideoCodec.H265 to CodecCapabilityRange(maxWidth = 2560, maxHeight = 1440, maxFpsAtDefault = 120)
+            )
+        )
+        val adopted = DisplayNegotiator.negotiate(
+            hostProfile = fhdHost,
+            nodeCaps = lowResNode,
+            settings = StreamSettings(captureMode = CaptureMode.VIRTUAL_DISPLAY),
+            isWifiTransport = true
+        )
+        assertEquals(1088, adopted.streamWidth)
+        assertEquals(2400, adopted.streamHeight)
+        assertTrue("Wi-Fi auto bitrate must stay <= 8 Mbps", adopted.bitrateBps <= 8_000_000)
     }
 
     @Test

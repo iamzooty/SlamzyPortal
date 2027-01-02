@@ -147,15 +147,9 @@ class NodeSessionCoordinator(
     private val droppedMediaFrames = AtomicLong(0L)
     private val promotionLock = Any()
 
-    private val mediaOutbox = Channel<PortalFrame>(
-        capacity = 128,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-        onUndeliveredElement = {
-            if (running.get() && activeSessionAuthenticated) {
-                droppedMediaFrames.incrementAndGet()
-            }
-        }
-    )
+    private val mediaQueueLock = Any()
+    private val pendingMediaFrames = ArrayDeque<PortalFrame>()
+    private val mediaSignal = Channel<Unit>(capacity = Channel.CONFLATED)
 
     @Volatile
     private var activeChannel: TransportChannel? = null
@@ -190,10 +184,17 @@ class NodeSessionCoordinator(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         mediaWriterJob = scope.launch {
-            for (frame in mediaOutbox) {
+            while (isActive && running.get()) {
+                val next = synchronized(mediaQueueLock) {
+                    if (pendingMediaFrames.isEmpty()) null else pendingMediaFrames.removeFirst()
+                }
+                if (next == null) {
+                    mediaSignal.receiveCatching().getOrNull() ?: break
+                    continue
+                }
                 val ch = activeChannel
                 if (ch != null && activeSessionAuthenticated && ch.isConnected) {
-                    ch.sendFrame(frame)
+                    ch.sendFrame(next)
                 }
             }
         }
@@ -215,7 +216,60 @@ class NodeSessionCoordinator(
         val channel = activeChannel ?: return
         if (!activeSessionAuthenticated || !channel.isConnected) return
         queuedMediaFrames.incrementAndGet()
-        mediaOutbox.trySend(frame)
+        val isVideo = frame.opcode == PortalOpcode.VIDEO_NAL_UNIT
+        val isConfig = (frame.flags.toInt() and PortalProtocol.FLAG_CODEC_CONFIG.toInt()) != 0
+        val isKeyframe = (frame.flags.toInt() and PortalProtocol.FLAG_KEYFRAME.toInt()) != 0
+        val maxVideoQueue = if (channel.mode == TransportMode.WIFI_NSD) 4 else 6
+
+        synchronized(mediaQueueLock) {
+            if (isVideo) {
+                if (isKeyframe && !isConfig) {
+                    // Fresh keyframe supersedes any queued stale non-config video frames immediately
+                    val iter = pendingMediaFrames.iterator()
+                    while (iter.hasNext()) {
+                        val queued = iter.next()
+                        val queuedConfig =
+                            (queued.flags.toInt() and PortalProtocol.FLAG_CODEC_CONFIG.toInt()) != 0
+                        if (queued.opcode == PortalOpcode.VIDEO_NAL_UNIT && !queuedConfig) {
+                            iter.remove()
+                            droppedMediaFrames.incrementAndGet()
+                        }
+                    }
+                } else if (!isConfig) {
+                    // Bound queued video frames tightly to prevent latency pileup on Wi-Fi/USB
+                    var videoCount = pendingMediaFrames.count { it.opcode == PortalOpcode.VIDEO_NAL_UNIT }
+                    if (videoCount >= maxVideoQueue) {
+                        val iter = pendingMediaFrames.iterator()
+                        while (iter.hasNext() && videoCount >= maxVideoQueue) {
+                            val queued = iter.next()
+                            val queuedProtected =
+                                (queued.flags.toInt() and (PortalProtocol.FLAG_CODEC_CONFIG.toInt() or PortalProtocol.FLAG_KEYFRAME.toInt())) != 0
+                            if (queued.opcode == PortalOpcode.VIDEO_NAL_UNIT && !queuedProtected) {
+                                iter.remove()
+                                videoCount--
+                                droppedMediaFrames.incrementAndGet()
+                            }
+                        }
+                        if (videoCount >= maxVideoQueue) {
+                            // Queue still full with protected frames; drop incoming P-frame cleanly
+                            droppedMediaFrames.incrementAndGet()
+                            return
+                        }
+                    }
+                }
+            } else if (pendingMediaFrames.size > 32) {
+                // Keep audio bounded too
+                val iter = pendingMediaFrames.iterator()
+                while (iter.hasNext() && pendingMediaFrames.size > 24) {
+                    if (iter.next().opcode == PortalOpcode.AUDIO_PCM_FRAME) {
+                        iter.remove()
+                        droppedMediaFrames.incrementAndGet()
+                    }
+                }
+            }
+            pendingMediaFrames.addLast(frame)
+        }
+        mediaSignal.trySend(Unit)
     }
 
     fun notifyNodeDisplayChanged() {
@@ -227,7 +281,12 @@ class NodeSessionCoordinator(
             val hostProfile = lastHostProfile ?: return@launch
             val settings = lastStreamSettings
             val nodeCaps = nodeCapabilitiesProvider()
-            val targetNeg = DisplayNegotiator.negotiate(hostProfile, nodeCaps, settings)
+            val targetNeg = DisplayNegotiator.negotiate(
+                hostProfile = hostProfile,
+                nodeCaps = nodeCaps,
+                settings = settings,
+                isWifiTransport = (channel.mode == TransportMode.WIFI_NSD)
+            )
             val actualNeg = onNegotiatedStreamUpdate(targetNeg, settings)
             currentNegotiation = actualNeg
             activeAudioEnabled = actualNeg.audioEnabled
@@ -250,7 +309,8 @@ class NodeSessionCoordinator(
         currentSessionJob = null
         mediaWriterJob?.cancel()
         mediaWriterJob = null
-        mediaOutbox.close()
+        synchronized(mediaQueueLock) { pendingMediaFrames.clear() }
+        mediaSignal.close()
         val ch = activeChannel
         activeChannel = null
         if (ch != null) {
@@ -373,8 +433,8 @@ class NodeSessionCoordinator(
                         onNegotiatedStreamStop("Preempted by new session on ${channelMode.displayLabel}")
                     }
 
-                    while (mediaOutbox.tryReceive().isSuccess) {
-                        // Drain stale media frames from prior session
+                    synchronized(mediaQueueLock) {
+                        pendingMediaFrames.clear()
                     }
 
                     myGen = currentSessionGen.incrementAndGet()
@@ -514,7 +574,8 @@ class NodeSessionCoordinator(
                             val negotiation = DisplayNegotiator.negotiate(
                                 hostProfile = profilePayload.profile,
                                 nodeCaps = nodeCaps,
-                                settings = profilePayload.settings
+                                settings = profilePayload.settings,
+                                isWifiTransport = (channelMode == TransportMode.WIFI_NSD)
                             )
                             currentNegotiation = negotiation
                             channel.sendFrame(
@@ -541,7 +602,8 @@ class NodeSessionCoordinator(
                             val targetNeg = DisplayNegotiator.negotiate(
                                 hostProfile = hostProfile,
                                 nodeCaps = nodeCaps,
-                                settings = start.settings
+                                settings = start.settings,
+                                isWifiTransport = (channelMode == TransportMode.WIFI_NSD)
                             )
                             queuedMediaFrames.set(0L)
                             droppedMediaFrames.set(0L)
@@ -577,7 +639,8 @@ class NodeSessionCoordinator(
                             val targetNeg = DisplayNegotiator.negotiate(
                                 hostProfile = hostProfile,
                                 nodeCaps = nodeCaps,
-                                settings = update.settings
+                                settings = update.settings,
+                                isWifiTransport = (channelMode == TransportMode.WIFI_NSD)
                             )
                             val actualNeg = onNegotiatedStreamUpdate(targetNeg, update.settings)
                             currentNegotiation = actualNeg

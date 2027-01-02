@@ -572,19 +572,30 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun updateTelemetryUi(snapshot: TelemetrySnapshot) {
         updateWifiBadgeVisibility()
+        val netMs = snapshot.estimatedLatencyMs.coerceAtLeast(0)
+        val decMs = videoDecoder.measuredDecodeMs.coerceAtLeast(0)
+        val totalPipelineMs = netMs + decMs
         binding.tvInWindowTelemetry.text = if (hudCollapsed) {
-            String.format(Locale.US, "%.0f FPS | %dms", snapshot.fps, snapshot.estimatedLatencyMs)
+            String.format(
+                Locale.US,
+                "%.0f FPS · %dms (net %d+dec %d)",
+                snapshot.fps,
+                totalPipelineMs,
+                netMs,
+                decMs
+            )
         } else {
             String.format(
                 Locale.US,
-                "%.0f FPS | %.1f Mbps | %s | %d ms | %dx%d | %.1f%%",
+                "%.0f FPS · %dms (net %d+dec %d) · %.1f Mbps · %s · %dx%d",
                 snapshot.fps,
+                totalPipelineMs,
+                netMs,
+                decMs,
                 snapshot.bitrateMbps,
                 snapshot.transportMode.name,
-                snapshot.estimatedLatencyMs,
                 snapshot.widthPx,
-                snapshot.heightPx,
-                snapshot.packetLossPercent
+                snapshot.heightPx
             )
         }
     }

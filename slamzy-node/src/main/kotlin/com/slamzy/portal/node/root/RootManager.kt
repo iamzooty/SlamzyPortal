@@ -221,6 +221,10 @@ class RootManager(
         return executeValidated(ValidatedRootOperation.ExpandStatusBar)
     }
 
+    fun launchHomeOnDisplay(displayId: Int): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.LaunchHomeOnDisplay(displayId))
+    }
+
     fun buildStartDaemonSpec(
         apkPath: String,
         nativeLibDir: String,

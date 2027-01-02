@@ -72,17 +72,25 @@ class SessionAuthAndAllowlistTest {
         val killSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.KillDaemonProcess
         ).getOrThrow()
-        assertEquals(listOf("pkill", "-x", "slamzy_node_daemon"), killSpec.argv)
+        assertEquals(listOf("pkill", "-f", "^slamzy_node_daemon"), killSpec.argv)
 
         val expandSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.ExpandStatusBar
         ).getOrThrow()
         assertEquals(listOf("cmd", "statusbar", "expand-notifications"), expandSpec.argv)
 
-        val adbUsbSpec = RootCommandAllowlist.buildCommandSpec(
-            ValidatedRootOperation.SetUsbFunction("adb")
+        val launchHomeSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.LaunchHomeOnDisplay(2)
         ).getOrThrow()
-        assertEquals(listOf("svc", "usb", "setFunctions", "adb"), adbUsbSpec.argv)
+        assertEquals(
+            listOf("am", "start", "--display", "2", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"),
+            launchHomeSpec.argv
+        )
+
+        val adbUsbSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.SetUsbFunction("rndis")
+        ).getOrThrow()
+        assertEquals(listOf("svc", "usb", "setFunctions", "rndis"), adbUsbSpec.argv)
 
         val mtkChargerSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.WriteSysfsControl(

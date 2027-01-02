@@ -143,7 +143,8 @@ object DisplayNegotiator {
     fun negotiate(
         hostProfile: DisplayProfile,
         nodeCaps: NodeDisplayCapabilities,
-        settings: StreamSettings = StreamSettings()
+        settings: StreamSettings = StreamSettings(),
+        isWifiTransport: Boolean = false
     ): DisplayNegotiationResult {
         val commonCodecs = hostProfile.supportedCodecs.intersect(nodeCaps.supportedCodecs)
         val codec = when (settings.codecPreference) {
@@ -171,13 +172,24 @@ object DisplayNegotiator {
             }
         }
 
-        val nodeW = nodeCaps.nativeWidthPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
-        val nodeH = nodeCaps.nativeHeightPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        // In VIRTUAL_DISPLAY mode, adopt the Host's exact resolution and aspect ratio so the
+        // headless Compute Node renders natively for the Host screen (e.g. 1080x2400 or 1920x1080).
+        // In MIRROR mode, preserve the Compute Node's native display aspect ratio.
+        val sourceW = if (settings.captureMode == CaptureMode.VIRTUAL_DISPLAY) {
+            hostProfile.widthPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        } else {
+            nodeCaps.nativeWidthPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        }
+        val sourceH = if (settings.captureMode == CaptureMode.VIRTUAL_DISPLAY) {
+            hostProfile.heightPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        } else {
+            nodeCaps.nativeHeightPx.coerceAtLeast(MIN_SHORT_EDGE_PX)
+        }
 
         val scale = (if (settings.resolutionScale.isFinite()) settings.resolutionScale else 1.0f)
             .coerceIn(0.25f, 1.0f)
-        var w = nodeW.toFloat() * scale
-        var h = nodeH.toFloat() * scale
+        var w = sourceW.toFloat() * scale
+        var h = sourceH.toFloat() * scale
 
         if (settings.maxShortEdgePx > 0) {
             val currentShort = minOf(w, h)
@@ -200,7 +212,7 @@ object DisplayNegotiator {
             minOf(hostDecCaps.maxWidth, hostDecCaps.maxHeight)
         ).coerceAtLeast(MIN_SHORT_EDGE_PX)
 
-        val (boundW, boundH) = if (nodeW >= nodeH) capLong to capShort else capShort to capLong
+        val (boundW, boundH) = if (sourceW >= sourceH) capLong to capShort else capShort to capLong
         if (w > boundW.toFloat() || h > boundH.toFloat()) {
             val clampScale = minOf(boundW.toFloat() / w, boundH.toFloat() / h)
             w *= clampScale
@@ -244,8 +256,9 @@ object DisplayNegotiator {
             settings.bitrateBps.coerceIn(1_000_000, 60_000_000)
         } else {
             val bppFactor = if (codec == VideoCodec.H265) 0.08 else 0.12
+            val autoMax = if (isWifiTransport) 8_000_000.0 else 35_000_000.0
             (streamWidth.toDouble() * streamHeight.toDouble() * targetFps.toDouble() * bppFactor)
-                .coerceIn(2_000_000.0, 50_000_000.0)
+                .coerceIn(2_000_000.0, autoMax)
                 .toInt()
         }
 

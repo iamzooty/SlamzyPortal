@@ -210,8 +210,19 @@ object SlamzyDaemonMain {
                     actualFps = encoder.activeFps
                     actualCodec = encoder.activeCodec
 
+                    val virtualDpi = if (negotiation.captureMode == CaptureMode.VIRTUAL_DISPLAY) {
+                        ((minOf(actualW, actualH) * 440) / 1080).coerceIn(200, 560)
+                    } else {
+                        null
+                    }
                     if (!isUpdate || activeCaptureMode != negotiation.captureMode) {
-                        val capRes = capturer.startCapture(negotiation.captureMode, surface, actualW, actualH)
+                        val capRes = capturer.startCapture(
+                            mode = negotiation.captureMode,
+                            surface = surface,
+                            streamWidth = actualW,
+                            streamHeight = actualH,
+                            targetDensityDpi = virtualDpi
+                        )
                         if (capRes.isFailure) {
                             val err = capRes.exceptionOrNull()
                             log("CRITICAL: Headless capture failed: ${err?.javaClass?.simpleName}: ${err?.message}")
@@ -219,14 +230,36 @@ object SlamzyDaemonMain {
                         activeCaptureMode = capRes.getOrDefault(negotiation.captureMode)
                     } else {
                         if (!capturer.updateSurfaceAndProjection(surface, actualW, actualH)) {
-                            val capRes = capturer.startCapture(negotiation.captureMode, surface, actualW, actualH)
+                            val capRes = capturer.startCapture(
+                                mode = negotiation.captureMode,
+                                surface = surface,
+                                streamWidth = actualW,
+                                streamHeight = actualH,
+                                targetDensityDpi = virtualDpi
+                            )
                             if (capRes.isFailure) {
                                 val err = capRes.exceptionOrNull()
                                 log("CRITICAL: Headless capture restart failed: ${err?.javaClass?.simpleName}: ${err?.message}")
                             }
+                            activeCaptureMode = capRes.getOrDefault(negotiation.captureMode)
                         }
                     }
-                    log("Streaming ${actualW}x${actualH}@${actualFps}fps (${actualCodec.name}, ${encoder.activeEncoderName}, mode=$activeCaptureMode)")
+
+                    val dispId = capturer.activeDisplayId
+                    inputInjector.setTargetDisplayId(dispId)
+                    if (dispId > 0) {
+                        inputInjector.updateDimensions(actualW, actualH)
+                        val launchRes = rootManager.launchHomeOnDisplay(dispId)
+                        log("Launched HOME on VirtualDisplay #$dispId -> ${launchRes.isSuccess}")
+                    } else {
+                        inputInjector.updateDimensions(metrics.widthPx, metrics.heightPx)
+                    }
+
+                    log(
+                        "Streaming ${actualW}x${actualH}@${actualFps}fps " +
+                            "(${actualCodec.name}, ${encoder.activeEncoderName}, lowLat=${encoder.activeLowLatency}, " +
+                            "${negotiation.bitrateBps / 1_000_000}Mbps, mode=$activeCaptureMode, displayId=$dispId)"
+                    )
                 } else {
                     actualW = videoPipeline?.activeWidth ?: negotiation.streamWidth
                     actualH = videoPipeline?.activeHeight ?: negotiation.streamHeight
@@ -307,9 +340,23 @@ object SlamzyDaemonMain {
                     deviceController.restoreBrightnessAndBlanking()
                 }
                 NodeActionType.SET_USB_FUNCTION -> {
-                    if (payload.stringArg.isNotBlank()) {
-                        val res = rootManager.setUsbFunction(payload.stringArg)
-                        log("SET_USB_FUNCTION(${payload.stringArg}) -> ${res.isSuccess}")
+                    val rawArg = payload.stringArg.trim().lowercase()
+                    if (rawArg.isNotBlank()) {
+                        // Android 13 `svc usb setFunctions` expects single function tokens ("rndis", "mtp", "ncm")
+                        val normalized = when (rawArg) {
+                            "rndis,adb", "rndis" -> "rndis"
+                            "adb", "mtp" -> "mtp"
+                            else -> rawArg
+                        }
+                        if (normalized == "rndis") {
+                            val tetherOk = setUsbTetheringViaFramework(systemContext, enabled = true)
+                            val svcRes = rootManager.setUsbFunction("rndis")
+                            log("SET_USB_FUNCTION(rndis): tether=$tetherOk, svc=${svcRes.isSuccess}")
+                        } else {
+                            setUsbTetheringViaFramework(systemContext, enabled = false)
+                            val svcRes = rootManager.setUsbFunction(normalized)
+                            log("SET_USB_FUNCTION($normalized) -> ${svcRes.isSuccess}")
+                        }
                     }
                 }
                 NodeActionType.EXPAND_NOTIFICATIONS -> {
@@ -321,6 +368,7 @@ object SlamzyDaemonMain {
 
         fun cleanupAndRestoreSession(reason: String) {
             log("Restoring Node state ($reason)...")
+            inputInjector.setTargetDisplayId(0)
             stopMediaPipelinesOnly()
             deviceController.executeIdempotentRestore {
                 capturer.stopCapture()
@@ -431,6 +479,48 @@ object SlamzyDaemonMain {
             }
             thread?.javaClass?.getMethod("getSystemContext")?.invoke(thread) as? Context
         }.getOrNull()
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun setUsbTetheringViaFramework(context: Context?, enabled: Boolean): Boolean {
+        if (context == null) return false
+        // 1. Android 11+ TetheringManager (startTethering / stopTethering for TETHERING_USB = 1)
+        val tmOk = runCatching {
+            val tm = context.getSystemService("tethering") ?: return@runCatching false
+            val tmClass = tm.javaClass
+            if (enabled) {
+                val reqBuilderClass = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
+                val builder = reqBuilderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(1) // TETHERING_USB = 1
+                runCatching {
+                    reqBuilderClass.getMethod("setShouldShowEntitlementUi", Boolean::class.javaPrimitiveType)
+                        .invoke(builder, false)
+                }
+                val req = reqBuilderClass.getMethod("build").invoke(builder)
+                val cbClass = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
+                val cb = java.lang.reflect.Proxy.newProxyInstance(
+                    cbClass.classLoader,
+                    arrayOf(cbClass)
+                ) { _, _, _ -> null }
+                tmClass.getMethod(
+                    "startTethering",
+                    req.javaClass,
+                    java.util.concurrent.Executor::class.java,
+                    cbClass
+                ).invoke(tm, req, java.util.concurrent.Executor { it.run() }, cb)
+            } else {
+                tmClass.getMethod("stopTethering", Int::class.javaPrimitiveType).invoke(tm, 1)
+            }
+            true
+        }.getOrDefault(false)
+        if (tmOk) return true
+
+        // 2. Fallback: ConnectivityManager.setUsbTethering(boolean)
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) ?: return@runCatching false
+            val res = cm.javaClass.getMethod("setUsbTethering", Boolean::class.javaPrimitiveType)
+                .invoke(cm, enabled) as? Int
+            res == 0
+        }.getOrDefault(false)
     }
 
     private fun log(msg: String) {

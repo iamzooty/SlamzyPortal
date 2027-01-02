@@ -411,10 +411,10 @@ class NodeRootAndSafetyTest {
             val touchInjected = mutableListOf<Pair<Int, Int>>()
             val fallback = object : InputEventFallback {
                 override fun isAvailable(): Boolean = true
-                override fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int) {
+                override fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int, displayId: Int) {
                     touchInjected.add(targetWidth to targetHeight)
                 }
-                override fun injectKey(packet: KeyInputPacket) = Unit
+                override fun injectKey(packet: KeyInputPacket, displayId: Int) = Unit
             }
             val fbInjector = InputInjector(
                 rootManager = RootManager(failingUinputExec),

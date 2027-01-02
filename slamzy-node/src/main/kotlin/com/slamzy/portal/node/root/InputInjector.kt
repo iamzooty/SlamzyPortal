@@ -28,8 +28,8 @@ interface UinputSink {
 
 interface InputEventFallback {
     fun isAvailable(): Boolean
-    fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int)
-    fun injectKey(packet: KeyInputPacket)
+    fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int, displayId: Int = 0)
+    fun injectKey(packet: KeyInputPacket, displayId: Int = 0)
 }
 
 class ProcessUinputSink(
@@ -146,7 +146,7 @@ class InputManagerGlobalFallback : InputEventFallback {
     override fun isAvailable(): Boolean = ensureResolved()
 
     @SuppressLint("Recycle")
-    override fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int) {
+    override fun injectTouch(packet: TouchInputPacket, targetWidth: Int, targetHeight: Int, displayId: Int) {
         if (!ensureResolved() || packet.pointers.isEmpty()) return
         val instance = managerInstance ?: return
         val method = injectMethod ?: return
@@ -202,6 +202,12 @@ class InputManagerGlobalFallback : InputEventFallback {
             InputDevice.SOURCE_TOUCHSCREEN,
             0
         )
+        if (displayId > 0) {
+            runCatching {
+                InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                    .invoke(ev, displayId)
+            }
+        }
         try {
             method.invoke(instance, ev, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (_: Throwable) {
@@ -213,7 +219,7 @@ class InputManagerGlobalFallback : InputEventFallback {
         }
     }
 
-    override fun injectKey(packet: KeyInputPacket) {
+    override fun injectKey(packet: KeyInputPacket, displayId: Int) {
         if (!ensureResolved()) return
         val instance = managerInstance ?: return
         val method = injectMethod ?: return
@@ -231,6 +237,12 @@ class InputManagerGlobalFallback : InputEventFallback {
             0,
             InputDevice.SOURCE_KEYBOARD
         )
+        if (displayId > 0) {
+            runCatching {
+                InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                    .invoke(ev, displayId)
+            }
+        }
         try {
             method.invoke(instance, ev, INJECT_INPUT_EVENT_MODE_ASYNC)
         } catch (_: Throwable) {
@@ -261,6 +273,12 @@ class InputInjector(
     private var sink: UinputSink? = null
     private var targetWidth: Int = 1080
     private var targetHeight: Int = 1920
+    @Volatile
+    private var targetDisplayId: Int = 0
+
+    fun setTargetDisplayId(displayId: Int) {
+        targetDisplayId = displayId.coerceAtLeast(0)
+    }
 
     fun findHelperBinary(): String? {
         val candidates = buildList {
@@ -348,8 +366,9 @@ class InputInjector(
         synchronized(lock) {
             if (!active.get()) return
             val filtered = pointerTracker.processOutgoingTouch(packet) ?: return
-            if (usingFallback.get()) {
-                fallbackInjector?.injectTouch(filtered, targetWidth, targetHeight)
+            val dispId = targetDisplayId
+            if (usingFallback.get() || (dispId > 0 && fallbackInjector?.isAvailable() == true)) {
+                fallbackInjector?.injectTouch(filtered, targetWidth, targetHeight, dispId)
                 return
             }
             val currentSink = sink ?: return
@@ -367,14 +386,15 @@ class InputInjector(
         synchronized(lock) {
             if (!active.get()) return
             pointerTracker.recordKeyState(packet.keyCode, packet.isDown)
-            // Route Android system navigation keys (Home=3, Back=4, AppSwitch=187) through
-            // InputManagerGlobal when available so OEM keymaps never drop Recents/Home/Back.
+            // Route Android system navigation keys (Home=3, Back=4, AppSwitch=187) or secondary
+            // virtual display keys through InputManagerGlobal so OEM keymaps & display targeting always work.
+            val dispId = targetDisplayId
             val isSystemNavKey = packet.keyCode == KeyEvent.KEYCODE_HOME ||
                 packet.keyCode == KeyEvent.KEYCODE_BACK ||
                 packet.keyCode == KeyEvent.KEYCODE_APP_SWITCH
             val fb = fallbackInjector
-            if (usingFallback.get() || (isSystemNavKey && fb != null && fb.isAvailable())) {
-                fb?.injectKey(packet)
+            if (usingFallback.get() || ((isSystemNavKey || dispId > 0) && fb != null && fb.isAvailable())) {
+                fb?.injectKey(packet, dispId)
                 return
             }
             val currentSink = sink ?: return
@@ -404,14 +424,14 @@ class InputInjector(
             activeTouchSlots.clear()
             return
         }
-        if (usingFallback.get()) {
+        if (usingFallback.get() || targetDisplayId > 0) {
             val fb = fallbackInjector
             if (fb != null) {
                 for (touch in bundle.touchReleases) {
-                    fb.injectTouch(touch, targetWidth, targetHeight)
+                    fb.injectTouch(touch, targetWidth, targetHeight, targetDisplayId)
                 }
                 for (key in bundle.keyReleases) {
-                    fb.injectKey(key)
+                    fb.injectKey(key, targetDisplayId)
                 }
             }
             activeTouchSlots.clear()

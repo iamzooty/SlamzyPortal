@@ -67,7 +67,7 @@ class NodeAoaTransport(
                             lastLoggedWaitingMs = now
                             onStatus("AOA: Waiting for USB Accessory mode attachment")
                         }
-                        Thread.sleep(350L)
+                        Thread.sleep(100L)
                     }
                 }
             } catch (_: InterruptedException) {

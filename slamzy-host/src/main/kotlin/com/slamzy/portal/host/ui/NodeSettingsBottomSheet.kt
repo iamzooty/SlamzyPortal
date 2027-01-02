@@ -130,12 +130,12 @@ class NodeSettingsBottomSheet : BottomSheetDialogFragment() {
         }
         binding.btnActionUsbRndis.setOnClickListener {
             onNodeAction?.invoke(
-                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "rndis,adb")
+                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "rndis")
             )
         }
         binding.btnActionUsbAdb.setOnClickListener {
             onNodeAction?.invoke(
-                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "adb")
+                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "mtp")
             )
         }
 
