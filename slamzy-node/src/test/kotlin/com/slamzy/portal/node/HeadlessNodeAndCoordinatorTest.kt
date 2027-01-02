@@ -137,10 +137,8 @@ class HeadlessNodeAndCoordinatorTest {
         val nodeAuth = SessionAuth(secret)
         val hostAuth = SessionAuth(secret)
 
-        @Volatile
-        var nodeWidth = 720
-        @Volatile
-        var nodeHeight = 1612
+        val nodeWidth = AtomicInteger(720)
+        val nodeHeight = AtomicInteger(1612)
 
         val startedNegotiations = mutableListOf<DisplayNegotiationResult>()
         val updatedNegotiations = mutableListOf<DisplayNegotiationResult>()
@@ -154,8 +152,8 @@ class HeadlessNodeAndCoordinatorTest {
             deviceId = "TECNO-KJ5",
             nodeCapabilitiesProvider = {
                 NodeDisplayCapabilities(
-                    nativeWidthPx = nodeWidth,
-                    nativeHeightPx = nodeHeight,
+                    nativeWidthPx = nodeWidth.get(),
+                    nativeHeightPx = nodeHeight.get(),
                     densityDpi = 320,
                     physicalRefreshRateHz = 90,
                     supportedCodecs = setOf(VideoCodec.H264, VideoCodec.H265),
@@ -310,8 +308,8 @@ class HeadlessNodeAndCoordinatorTest {
         assertEquals(1, updatedNegotiations.size)
 
         // 8. Mid-session Node rotation triggers notifyNodeDisplayChanged -> fresh DISPLAY_CONFIG_ACK
-        nodeWidth = 1612
-        nodeHeight = 720
+        nodeWidth.set(1612)
+        nodeHeight.set(720)
         coordinator.notifyNodeDisplayChanged()
         val ack3 = ControlPayloadCodec.decodeDisplayConfigAck(readNextFromNode().payload).result
         assertTrue("Rotated stream width must exceed height", ack3.streamWidth > ack3.streamHeight)
