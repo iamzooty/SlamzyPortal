@@ -72,7 +72,17 @@ class SessionAuthAndAllowlistTest {
         val killSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.KillDaemonProcess
         ).getOrThrow()
-        assertEquals(listOf("pkill", "-f", "SlamzyDaemonMain"), killSpec.argv)
+        assertEquals(listOf("pkill", "-x", "slamzy_node_daemon"), killSpec.argv)
+
+        val expandSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.ExpandStatusBar
+        ).getOrThrow()
+        assertEquals(listOf("cmd", "statusbar", "expand-notifications"), expandSpec.argv)
+
+        val adbUsbSpec = RootCommandAllowlist.buildCommandSpec(
+            ValidatedRootOperation.SetUsbFunction("adb")
+        ).getOrThrow()
+        assertEquals(listOf("svc", "usb", "setFunctions", "adb"), adbUsbSpec.argv)
 
         val mtkChargerSpec = RootCommandAllowlist.buildCommandSpec(
             ValidatedRootOperation.WriteSysfsControl(

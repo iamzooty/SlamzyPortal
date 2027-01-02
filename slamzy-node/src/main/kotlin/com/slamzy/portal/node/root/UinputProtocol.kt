@@ -440,6 +440,8 @@ object UinputProtocol {
             152 -> 72  // KEYCODE_NUMPAD_8 -> KEY_KP8
             153 -> 73  // KEYCODE_NUMPAD_9 -> KEY_KP9
 
+            187 -> 580 // KEYCODE_APP_SWITCH -> KEY_APPSELECT
+
             else -> 240 // KEY_UNKNOWN
         }
     }

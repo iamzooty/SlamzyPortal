@@ -367,8 +367,14 @@ class InputInjector(
         synchronized(lock) {
             if (!active.get()) return
             pointerTracker.recordKeyState(packet.keyCode, packet.isDown)
-            if (usingFallback.get()) {
-                fallbackInjector?.injectKey(packet)
+            // Route Android system navigation keys (Home=3, Back=4, AppSwitch=187) through
+            // InputManagerGlobal when available so OEM keymaps never drop Recents/Home/Back.
+            val isSystemNavKey = packet.keyCode == KeyEvent.KEYCODE_HOME ||
+                packet.keyCode == KeyEvent.KEYCODE_BACK ||
+                packet.keyCode == KeyEvent.KEYCODE_APP_SWITCH
+            val fb = fallbackInjector
+            if (usingFallback.get() || (isSystemNavKey && fb != null && fb.isAvailable())) {
+                fb?.injectKey(packet)
                 return
             }
             val currentSink = sink ?: return

@@ -46,16 +46,24 @@
     <string name="btn_hide_logs">Hide Diagnostics Log</string>
     <string name="status_idle">Idle — Connect Compute Node via USB-C cable.</string>
 
-    <string name="hud_waiting">Waiting for stream telemetry…</string>
+    <string name="hud_waiting">Connecting…</string>
     <string name="hud_wifi_badge">WIFI</string>
-    <string name="hud_settings">Settings</string>
-    <string name="hud_disconnect">Exit</string>
-    <string name="hud_collapse_desc">Collapse or expand HUD</string>
+    <string name="hud_menu_open">▾ Menu</string>
+    <string name="hud_menu_close">▴ Hide</string>
+    <string name="hud_compute_back">◀ Back</string>
+    <string name="hud_compute_home">● Home</string>
+    <string name="hud_compute_recents">■ Apps</string>
+    <string name="hud_compute_shade">🔔 Shade</string>
+    <string name="hud_settings">⚙ Settings</string>
+    <string name="hud_disconnect">✕ Exit</string>
+    <string name="hud_collapse_desc">Toggle fullscreen controls</string>
 
     <string name="sheet_title">Live Node Controls &amp; Settings</string>
     <string name="sheet_quick_actions">Quick Node Actions</string>
     <string name="action_request_keyframe">Keyframe</string>
     <string name="action_blank_screen">Blank Screen</string>
     <string name="action_wake_screen">Wake Screen</string>
+    <string name="action_usb_rndis">USB Ethernet (RNDIS)</string>
+    <string name="action_usb_adb">USB Default (ADB)</string>
     <string name="btn_apply_live">Apply Live Settings</string>
 </resources>

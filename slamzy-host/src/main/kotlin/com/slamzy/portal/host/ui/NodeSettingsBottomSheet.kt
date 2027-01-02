@@ -128,6 +128,16 @@ class NodeSettingsBottomSheet : BottomSheetDialogFragment() {
             binding.swSheetBlankScreen.isChecked = false
             onNodeAction?.invoke(NodeActionPayload(NodeActionType.WAKE_SCREEN, enabled = false))
         }
+        binding.btnActionUsbRndis.setOnClickListener {
+            onNodeAction?.invoke(
+                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "rndis,adb")
+            )
+        }
+        binding.btnActionUsbAdb.setOnClickListener {
+            onNodeAction?.invoke(
+                NodeActionPayload(NodeActionType.SET_USB_FUNCTION, stringArg = "adb")
+            )
+        }
 
         binding.btnApplyLiveSettings.setOnClickListener {
             val updated = collectSettings()

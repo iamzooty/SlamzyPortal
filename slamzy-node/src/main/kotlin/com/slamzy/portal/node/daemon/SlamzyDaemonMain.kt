@@ -312,6 +312,10 @@ object SlamzyDaemonMain {
                         log("SET_USB_FUNCTION(${payload.stringArg}) -> ${res.isSuccess}")
                     }
                 }
+                NodeActionType.EXPAND_NOTIFICATIONS -> {
+                    val res = rootManager.expandNotifications()
+                    log("EXPAND_NOTIFICATIONS -> ${res.isSuccess}")
+                }
             }
         }
 

@@ -169,7 +169,8 @@ class RootManager(
     fun verifyRootExecution(): RootVerificationStatus {
         val suPath = executor.findSuBinary()
         val framework = executor.detectRootFramework()
-        val idResult = executeValidated(ValidatedRootOperation.VerifyRootIdentity)
+        // Allow up to 20s for interactive Magisk/KernelSU superuser grant prompt on first launch
+        val idResult = executeValidated(ValidatedRootOperation.VerifyRootIdentity, timeoutMs = 20_000L)
         if (idResult.isFailure) {
             return RootVerificationStatus(
                 suBinaryFound = suPath != null,
@@ -214,6 +215,10 @@ class RootManager(
 
     fun killDaemonProcess(): Result<RootCommandResult> {
         return executeValidated(ValidatedRootOperation.KillDaemonProcess)
+    }
+
+    fun expandNotifications(): Result<RootCommandResult> {
+        return executeValidated(ValidatedRootOperation.ExpandStatusBar)
     }
 
     fun buildStartDaemonSpec(

@@ -168,19 +168,55 @@ class HeadlessDisplayCapturer(
                 "SlamzyDaemon",
                 "SurfaceControl mirror failed: ${scRes.exceptionOrNull()?.javaClass?.simpleName}: ${scRes.exceptionOrNull()?.message}"
             )
+            val vdRes = startVirtualDisplay(
+                mode = CaptureMode.MIRROR,
+                surface = surface,
+                width = streamWidth,
+                height = streamHeight,
+                densityDpi = metrics.densityDpi
+            )
+            return if (vdRes.isSuccess) {
+                Result.success(CaptureMode.MIRROR)
+            } else {
+                Result.failure(
+                    vdRes.exceptionOrNull() ?: scRes.exceptionOrNull()
+                        ?: IllegalStateException("Failed to start headless display capture")
+                )
+            }
         }
 
+        // VIRTUAL_DISPLAY requested: try VirtualDisplay first, and if Android rejects uid=0
+        // systemContext packageName, automatically fall back to SurfaceControl Mirror so we
+        // never deliver a blank screen.
         val vdRes = startVirtualDisplay(
-            mode = mode,
+            mode = CaptureMode.VIRTUAL_DISPLAY,
             surface = surface,
             width = streamWidth,
             height = streamHeight,
             densityDpi = metrics.densityDpi
         )
-        return if (vdRes.isSuccess) {
-            Result.success(mode)
+        if (vdRes.isSuccess) {
+            return Result.success(CaptureMode.VIRTUAL_DISPLAY)
+        }
+        Log.w(
+            "SlamzyDaemon",
+            "VirtualDisplay capture unavailable (${vdRes.exceptionOrNull()?.javaClass?.simpleName}: ${vdRes.exceptionOrNull()?.message}); falling back to SurfaceControl Mirror"
+        )
+        val scFallback = startSurfaceControlMirror(
+            surface = surface,
+            sourceWidth = metrics.widthPx,
+            sourceHeight = metrics.heightPx,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight
+        )
+        return if (scFallback.isSuccess) {
+            currentCaptureMode = CaptureMode.MIRROR
+            Result.success(CaptureMode.MIRROR)
         } else {
-            Result.failure(vdRes.exceptionOrNull() ?: IllegalStateException("Failed to start headless display capture"))
+            Result.failure(
+                scFallback.exceptionOrNull() ?: vdRes.exceptionOrNull()
+                    ?: IllegalStateException("Failed to start headless display capture")
+            )
         }
     }
 

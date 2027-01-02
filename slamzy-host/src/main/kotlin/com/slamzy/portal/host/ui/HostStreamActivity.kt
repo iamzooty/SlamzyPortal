@@ -1,11 +1,13 @@
 package com.slamzy.portal.host.ui
 
-import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
+import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
-import android.view.MotionEvent
+import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.View
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -13,7 +15,10 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.slamzy.portal.core.display.DisplayNegotiationResult
 import com.slamzy.portal.core.display.VideoCodec
 import com.slamzy.portal.core.input.InputProtocol
+import com.slamzy.portal.core.input.KeyInputPacket
 import com.slamzy.portal.core.input.TouchAction
+import com.slamzy.portal.core.protocol.NodeActionPayload
+import com.slamzy.portal.core.protocol.NodeActionType
 import com.slamzy.portal.core.protocol.PortalFrame
 import com.slamzy.portal.core.protocol.PortalOpcode
 import com.slamzy.portal.core.protocol.PortalProtocol
@@ -21,6 +26,7 @@ import com.slamzy.portal.core.session.ConnectionState
 import com.slamzy.portal.core.session.TelemetrySnapshot
 import com.slamzy.portal.core.transport.ConnectionConstants
 import com.slamzy.portal.core.transport.TransportMode
+import com.slamzy.portal.host.R
 import com.slamzy.portal.host.databinding.ActivityHostStreamBinding
 import com.slamzy.portal.host.display.AudioOutputPlayer
 import com.slamzy.portal.host.display.VideoDecoderSurfaceController
@@ -40,7 +46,6 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
@@ -60,7 +65,7 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val inboundMediaBytes = AtomicLong(0L)
     private val streamWidthPx = AtomicInteger(1920)
     private val streamHeightPx = AtomicInteger(1080)
-    private var hudCollapsed = false
+    private var hudCollapsed = true
 
     private data class QueuedInput(val frame: PortalFrame, val critical: Boolean)
     private val motionInputChannel = Channel<PortalFrame>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -115,6 +120,7 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         setupHudInteractions()
+        setupFullscreenGestureIsolation()
         updateWifiBadgeVisibility()
         startInputWriterLoop()
         wireInputCallbacks()
@@ -122,6 +128,13 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         startStreamReceiveLoop()
         startHeartbeatLoop()
         startTelemetryLoop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enableImmersiveFullscreen()
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -199,15 +212,111 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.tvHudWifiBadge.visibility = if (isWifi) View.VISIBLE else View.GONE
     }
 
-    @SuppressLint("ClickableViewAccessibility")
+    private fun setupFullscreenGestureIsolation() {
+        // Forward Host Back button/gesture to the Compute device instead of minimizing Host;
+        // the user exits fullscreen explicitly via the red Exit button in the HUD menu.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                sendRemoteSystemKey(KeyEvent.KEYCODE_BACK)
+            }
+        })
+
+        // Exclude left/right edge bands from Host system back gestures (API 29+, capped to 180dp per edge)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            binding.hostInputCaptureView.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val w = view.width
+                val h = view.height
+                if (w > 0 && h > 0) {
+                    val density = resources.displayMetrics.density
+                    val edgeWidth = (36 * density).toInt().coerceAtMost(w / 4)
+                    val bandHeight = (180 * density).toInt().coerceAtMost(h)
+                    val top = ((h - bandHeight) / 2).coerceAtLeast(0)
+                    val bottom = (top + bandHeight).coerceAtMost(h)
+                    view.systemGestureExclusionRects = listOf(
+                        Rect(0, top, edgeWidth, bottom),
+                        Rect(w - edgeWidth, top, w, bottom)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun setHudExpanded(expanded: Boolean) {
+        hudCollapsed = !expanded
+        binding.hudExpandedPanel.visibility = if (expanded) View.VISIBLE else View.GONE
+        binding.tvHudExpandArrow.text = getString(
+            if (expanded) R.string.hud_menu_close else R.string.hud_menu_open
+        )
+    }
+
+    private fun sendRemoteSystemKey(keyCode: Int) {
+        val now = System.currentTimeMillis()
+        enqueueInputFrame(
+            opcode = PortalOpcode.INPUT_KEY_EVENT,
+            payload = InputProtocol.encodeKey(
+                KeyInputPacket(
+                    keyCode = keyCode,
+                    scanCode = 0,
+                    isDown = true,
+                    metaState = 0,
+                    eventTimeMs = now
+                )
+            ),
+            critical = true
+        )
+        enqueueInputFrame(
+            opcode = PortalOpcode.INPUT_KEY_EVENT,
+            payload = InputProtocol.encodeKey(
+                KeyInputPacket(
+                    keyCode = keyCode,
+                    scanCode = 0,
+                    isDown = false,
+                    metaState = 0,
+                    eventTimeMs = now + 20L
+                )
+            ),
+            critical = true
+        )
+    }
+
     private fun setupHudInteractions() {
+        setHudExpanded(false)
+
+        binding.hudTopPillRow.setOnClickListener {
+            setHudExpanded(hudCollapsed)
+        }
+
+        binding.btnHudCollapse.setOnClickListener {
+            setHudExpanded(false)
+        }
+
+        binding.btnComputeBack.setOnClickListener {
+            sendRemoteSystemKey(KeyEvent.KEYCODE_BACK)
+        }
+
+        binding.btnComputeHome.setOnClickListener {
+            sendRemoteSystemKey(KeyEvent.KEYCODE_HOME)
+        }
+
+        binding.btnComputeRecents.setOnClickListener {
+            sendRemoteSystemKey(KeyEvent.KEYCODE_APP_SWITCH)
+        }
+
+        binding.btnComputeShade.setOnClickListener {
+            setHudExpanded(false)
+            activityScope.launch(Dispatchers.IO) {
+                orchestrator?.sendNodeAction(NodeActionPayload(NodeActionType.EXPAND_NOTIFICATIONS))
+            }
+        }
+
         binding.btnStreamDisconnect.setOnClickListener {
-            requestDisconnectAndFinish("User pressed Disconnect")
+            requestDisconnectAndFinish("User pressed Exit")
         }
 
         binding.btnHudSettings.setOnClickListener {
             if (isFinishing || isDestroyed) return@setOnClickListener
             if (supportFragmentManager.findFragmentByTag("node_settings") != null) return@setOnClickListener
+            setHudExpanded(false)
             val sheet = NodeSettingsBottomSheet().apply {
                 onApplySettings = { updated ->
                     activityScope.launch(Dispatchers.IO) {
@@ -224,51 +333,6 @@ class HostStreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
             runCatching { sheet.show(supportFragmentManager, "node_settings") }
-        }
-
-        // Draggable + tap-to-collapse on HUD grip
-        var downRawX = 0f
-        var downRawY = 0f
-        var startTransX = 0f
-        var startTransY = 0f
-        var dragged = false
-
-        binding.tvHudDragToggle.setOnTouchListener { _, event ->
-            val hud = binding.inWindowHudContainer
-            val root = binding.streamRootContainer
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startTransX = hud.translationX
-                    startTransY = hud.translationY
-                    dragged = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (abs(dx) > 8f || abs(dy) > 8f) {
-                        dragged = true
-                    }
-                    if (dragged) {
-                        val minTransX = -(root.width - hud.width - 24f).coerceAtLeast(0f)
-                        val maxTransY = (root.height - hud.height - 24f).coerceAtLeast(0f)
-                        hud.translationX = (startTransX + dx).coerceIn(minTransX, 0f)
-                        hud.translationY = (startTransY + dy).coerceIn(0f, maxTransY)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!dragged) {
-                        hudCollapsed = !hudCollapsed
-                        binding.hudActionsGroup.visibility =
-                            if (hudCollapsed) View.GONE else View.VISIBLE
-                    }
-                    true
-                }
-                else -> false
-            }
         }
     }
 

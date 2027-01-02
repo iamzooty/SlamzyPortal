@@ -28,6 +28,7 @@ sealed class ValidatedRootOperation {
     ) : ValidatedRootOperation()
 
     object KillDaemonProcess : ValidatedRootOperation()
+    object ExpandStatusBar : ValidatedRootOperation()
     data class WriteSysfsControl(
         val kind: DeviceInterfaceKind,
         val path: String,
@@ -43,6 +44,7 @@ data class RootCommandSpec(
 object RootCommandAllowlist {
     private val BRIGHTNESS_RANGE = 0..255
     private val ALLOWED_USB_FUNCTIONS = setOf(
+        "adb",
         "mtp",
         "rndis",
         "rndis,adb",
@@ -158,7 +160,10 @@ object RootCommandAllowlist {
                 }
 
                 is ValidatedRootOperation.KillDaemonProcess ->
-                    listOf("pkill", "-f", "SlamzyDaemonMain")
+                    listOf("pkill", "-x", "slamzy_node_daemon")
+
+                is ValidatedRootOperation.ExpandStatusBar ->
+                    listOf("cmd", "statusbar", "expand-notifications")
 
                 is ValidatedRootOperation.WriteSysfsControl -> {
                     validateSysfsWrite(op.kind, op.path, op.value)
@@ -241,6 +246,7 @@ object RootCommandAllowlist {
                     ValidatedRootOperation.StartDaemonAppProcess(apkPath, nativeLibDir, dataDir, use64Bit)
                 }
                 "kill_daemon_process" -> ValidatedRootOperation.KillDaemonProcess
+                "expand_status_bar" -> ValidatedRootOperation.ExpandStatusBar
                 "write_sysfs_control" -> {
                     val kindRaw = params["kind"] ?: throw IllegalArgumentException("Missing 'kind' param")
                     val kind = parseInterfaceKind(kindRaw)

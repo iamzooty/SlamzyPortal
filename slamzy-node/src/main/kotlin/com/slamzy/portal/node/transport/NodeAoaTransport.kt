@@ -243,7 +243,15 @@ class NodeAoaTransport(
         val fd = pfd.fileDescriptor
         val input = FileInputStream(fd)
         val output = FileOutputStream(fd)
-        onStatus("AOA: Opened UsbManager accessory (${match.manufacturer}/${match.model})")
+        onStatus("AOA: Opened UsbManager accessory (${match.manufacturer}/${match.model}); waiting for Host ready magic...")
+        if (!awaitHostReadyMagic(input)) {
+            runCatching { input.close() }
+            runCatching { output.close() }
+            runCatching { pfd.close() }
+            if (activePfd === pfd) activePfd = null
+            return null
+        }
+        onStatus("AOA: Host ready magic received on UsbManager accessory!")
         return StreamTransportChannel(TransportMode.USB_AOA, input, output) {
             runCatching { input.close() }
             runCatching { output.close() }

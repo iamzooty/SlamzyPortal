@@ -97,7 +97,8 @@ enum class NodeActionType(val wireId: Byte) {
     SET_SCREEN_BLANK(0x02),
     SET_CHARGING(0x03),
     WAKE_SCREEN(0x04),
-    SET_USB_FUNCTION(0x05);
+    SET_USB_FUNCTION(0x05),
+    EXPAND_NOTIFICATIONS(0x06);
 
     companion object {
         fun fromWireId(id: Byte): NodeActionType? = values().firstOrNull { it.wireId == id }
